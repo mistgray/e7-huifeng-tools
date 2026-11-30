@@ -1,8 +1,8 @@
 # e7灰风工具箱
 
-面向 Windows、MuMu 模拟器和《第七史诗》国服的桌面工具箱。当前提供秘密商店刷取、本地刷取历史、自动获取装备和百里评分入口。一键装备评分在本项目继续开发。
+<img src="app/assets/merurin.png" alt="e7灰风工具箱图标" width="96">
 
-当前版本为 `v0.1`。
+面向 Windows、MuMu 模拟器和《第七史诗》国服的桌面工具箱。当前提供秘密商店刷取、本地刷取历史、自动获取装备和百里评分入口。一键装备评分在本项目继续开发。
 
 ## 启动原型
 
@@ -60,4 +60,4 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -B -m unittest discover -s tests -v
 ```
 
-应用图标由本地 STOVE 表情素材 `012_820_Merurin.jpg` 转为标题栏图像和多尺寸 Windows 图标。游戏素材权利归相应权利人。[素材来源](https://page.onstove.com/epicseven/tw/view/8645788)
+应用图标使用《第七史诗》STOVE 官方论坛发布的 Merurin 表情，素材权利归原权利人。[官方表情帖](https://page.onstove.com/epicseven/tw/view/8645788)
