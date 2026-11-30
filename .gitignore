@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.py[cod]
+/config.json
+/_ref/
+/data/
+/builds/
+/release/
+/trash/
+/e7-huifeng-tools-kickoff.md
+/docs/todo.md

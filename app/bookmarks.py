@@ -1,0 +1,255 @@
+from dataclasses import dataclass
+from datetime import datetime
+import logging
+from threading import Event
+
+from PySide6.QtCore import QLockFile, QThread, Signal
+
+from bot import paths
+from bot.bot import BookmarkBot, BotStopped
+from bot.device import Device
+from bot.mumu import MuMuError, installation_files, list_instances
+from bot.records import DataStore
+
+
+END_LABELS = {
+    "completed": "已完成", "stopped": "已停止", "failed": "刷取失败", "interrupted": "异常中断",
+}
+SLOW_RESPONSE_PREFIX = "[!] 游戏响应较慢，继续等待"
+
+
+def acquire_device_task_lock(bookmark_root):
+    bookmark_root.mkdir(parents=True, exist_ok=True)
+    lock = QLockFile(str(bookmark_root / "active.lock"))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(0):
+        raise MuMuError("此工具箱的另一窗口已有任务在使用 MuMu，或任务锁无法写入。", "设备被占用")
+    return lock
+
+
+def snapshot(stats):
+    found = stats.get("found", {})
+    return {
+        "refreshes": stats.get("refreshes", 0),
+        "bookmarks": found.get("mul_誓约书签", 0),
+        "medals": found.get("mul_神秘奖牌", 0),
+        "skystones": stats.get("spent_diamond", 0),
+        "gold": stats.get("spent_gold", 0),
+    }
+
+
+def time_label(moment):
+    moment = moment.astimezone()
+    format_text = "%m月%d日 %H:%M" if moment.year == datetime.now().year else "%Y年%m月%d日 %H:%M"
+    return moment.strftime(format_text)
+
+
+def result_label(status, reason):
+    if status == "stopped" and reason:
+        return "待核实"
+    if status == "completed" and reason:
+        return "记录异常"
+    return END_LABELS.get(status, status)
+
+
+class DeviceQuery(QThread):
+    """Read the installation and MuMu instance list in the background."""
+
+    def __init__(self, directory, parent=None):
+        super().__init__(parent)
+        self.directory = directory
+        self.result = {}
+
+    def run(self):
+        try:
+            manager, _ = installation_files(self.directory or None)
+            directory = str(manager.parent)
+            choices = list_instances(directory)
+            self.result = {
+                "directory": directory,
+                "choices": [
+                    {"index": index, "label": f"{index} · {name}" if name else f"实例 {index}"}
+                    for index, name in choices
+                ],
+            }
+        except MuMuError as error:
+            self.result = {"error": str(error)}
+        except Exception:
+            logging.exception("Could not read MuMu devices")
+            self.result = {"error": "读取 MuMu 设备失败，请检查安装目录后重试。"}
+
+
+@dataclass(frozen=True)
+class BookmarkRequest:
+    directory: str
+    index: int
+    target: int
+    fast: bool
+
+
+class ProgressSession:
+    """Publish the same confirmed snapshots already recorded by the core."""
+
+    def __init__(self, session, report):
+        self._session = session
+        self._report = report
+
+    def __getattr__(self, key):
+        return getattr(self._session, key)
+
+    def snapshot(self, stats, purchase=None):
+        self._session.snapshot(stats, purchase)
+        self._report(snapshot(stats))
+
+
+class BookmarkWorker(QThread):
+    updated = Signal(dict)
+
+    def __init__(self, request, data_root, parent=None):
+        super().__init__(parent)
+        self.request = request
+        self.data_root = data_root
+        self.stop_event = Event()
+        self.result = {}
+
+    def _check_stop(self):
+        if self.stop_event.is_set():
+            raise BotStopped()
+
+    def _stage(self, text):
+        self.updated.emit({"status": text})
+
+    def _on_log(self, line):
+        # ResponseWait reports this only when it extends past the brief wait.
+        if line.startswith(SLOW_RESPONSE_PREFIX):
+            self._stage("响应较慢 · 等待" + line[len(SLOW_RESPONSE_PREFIX):])
+        elif line.startswith("[nav] 恢复商店："):
+            self._stage("正在恢复商店")
+        elif line.startswith("[ok] 商店与天空石数量已核对"):
+            self._stage("正在刷取秘密商店")
+
+    def _confirmed(self, amounts):
+        self.updated.emit({**amounts, "status": "正在刷取秘密商店"})
+
+    def run(self):
+        request = self.request
+        started = datetime.now().astimezone()
+        lock = store = session = device = bot = None
+        status, reason, stats = "failed", "", {}
+        try:
+            self._check_stop()
+            lock = acquire_device_task_lock(self.data_root)
+
+            device = Device(index=request.index, mumu_dir=request.directory, log=lambda _line: None)
+            device.stop_event = self.stop_event
+            self._check_stop()
+            store = DataStore(self.data_root)
+            session = store.start_run("real", request.target, "toolbox", sink=self._on_log)
+            device.log = session.log
+            if not device.is_running():
+                self._check_stop()
+                self._stage("正在启动 MuMu")
+                if not device.launch():
+                    self._check_stop()
+                    raise MuMuError("MuMu 启动失败，请检查所选实例。", "启动失败")
+            self._check_stop()
+            self._stage("正在连接 MuMu")
+            if not device.wait_for_adb():
+                self._check_stop()
+                raise MuMuError("MuMu 已启动，但 ADB 在等待时间内仍未就绪。请查看本次日志。", "连接失败")
+            self._check_stop()
+            self._stage("正在进入秘密商店")
+            bot = BookmarkBot(
+                device, str(paths.points_file()),
+                cfg={
+                    "max_refresh": request.target,
+                    "fast_mode": request.fast,
+                    "session": ProgressSession(session, self._confirmed),
+                },
+                log=session.log,
+            )
+            bot.on_run_ready = lambda: self._stage("正在刷取秘密商店")
+            bot.run()
+            status, reason = bot.end_status, bot.end_reason
+            stats = bot.stats.as_dict()
+        except BotStopped:
+            status = "stopped"
+        except MuMuError as error:
+            if self.stop_event.is_set():
+                status = "stopped"
+            else:
+                reason = str(error)
+        except Exception:
+            logging.exception("Bookmark run failed")
+            reason = "刷取遇到异常，请在日志中查看详情。"
+            if session is not None:
+                session.log("[!] " + reason)
+        finally:
+            if bot is not None:
+                stats = bot.stats.as_dict()
+            if device is not None:
+                try:
+                    device.close()
+                except Exception:
+                    logging.exception("Could not release MuMu capture")
+                    reason = reason or "无法正常释放截图接口。"
+            if session is not None:
+                if bot is not None:
+                    try:
+                        bot.finish_diagnostics(status, reason)
+                    except Exception:
+                        logging.exception("Could not finish bookmark diagnostics")
+                try:
+                    session.finish(stats, status, reason)
+                    if not session.finished:
+                        reason = reason or "本局已结束，但结算写入失败。"
+                    reason = reason or session.recording_error
+                except Exception:
+                    logging.exception("Could not finish bookmark history")
+                    reason = reason or "本局已结束，但结算写入失败。"
+            if store is not None:
+                try:
+                    store.close()
+                except Exception:
+                    logging.exception("Could not close bookmark history")
+            if lock is not None and lock.isLocked():
+                lock.unlock()
+
+        visible_reason = reason
+        if not visible_reason and stats.get("stop_cause") == "insufficient_skystones":
+            visible_reason = "天空石不足，已停止。"
+        self.result = {
+            **snapshot(stats), "target": request.target, "mode": "real", "sample": False,
+            "time": time_label(started), "status": result_label(status, reason),
+            "reason": visible_reason, "label": "真实刷取",
+        }
+
+
+def read_bookmark_history(data_root, page, page_size):
+    empty = {
+        "rows": [], "pages": 1, "page": 0,
+        "summary": dict.fromkeys(("runs", "refreshes", "bookmarks", "medals", "skystones", "gold"), 0),
+    }
+    if not (data_root / "history.sqlite").is_file():
+        return empty
+    store = DataStore(data_root)
+    try:
+        view = store.history_page(include_abnormal=True, limit=page_size, offset=page * page_size)
+        pages = max(1, (view["count"] + page_size - 1) // page_size)
+        if page >= pages:
+            page = pages - 1
+            view = store.history_page(include_abnormal=True, limit=page_size, offset=page * page_size)
+    finally:
+        store.close()
+    rows = [{
+        "label": "真实刷取", "mode": "real", "sample": False,
+        "time": time_label(datetime.fromisoformat(row["started_at"])),
+        "sort_at": datetime.fromisoformat(row["ended_at"] or row["started_at"]).timestamp(),
+        "status": result_label(row["status"], row["error"]), "reason": row["error"],
+        "refreshes": row["refreshes"], "bookmarks": row["bookmarks"], "medals": row["medals"],
+        "skystones": row["diamonds"], "gold": row["gold"],
+    } for row in view["rows"]]
+    total = view["summary"]
+    summary = {field: total[field] for field in ("runs", "refreshes", "bookmarks", "medals", "gold")}
+    summary["skystones"] = total["diamonds"]
+    return {"rows": rows, "summary": summary, "page": page, "pages": pages}
