@@ -18,6 +18,7 @@ ColumnLayout {
     UiText {
         theme: heading.theme
         text: heading.summary
+        visible: text.length > 0
         color: theme.muted
         Layout.fillWidth: true
         wrapMode: Text.Wrap

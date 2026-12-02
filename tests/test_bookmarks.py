@@ -1,10 +1,14 @@
+from contextlib import closing
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from app.bookmarks import BookmarkRequest, BookmarkWorker, read_bookmark_history
+from app.bookmarks import BookmarkRequest, BookmarkWorker, bookmark_evaluation, read_bookmark_history
+from bot.history import evaluate
+from bot.records import DataStore
 
 
 class BookmarkWorkerTests(unittest.TestCase):
@@ -57,12 +61,17 @@ class BookmarkWorkerTests(unittest.TestCase):
         self.assertIn({"status": "响应较慢 · 等待刷新结果"}, updates)
         self.assertEqual(updates[-1]["status"], "正在刷取秘密商店")
         self.assertEqual(updates[-1]["refreshes"], 30)
+        self.assertEqual(updates[-1]["evaluation"], self.worker.result["evaluation"])
+        self.assertTrue(updates[-1]["evaluation"]["total"]["rated"])
+        self.assertEqual(updates[-1]["evaluation"]["total"]["gate"], "样本较少")
         view = read_bookmark_history(self.root, 0, 50)
         self.assertEqual(view["summary"]["runs"], 1)
         self.assertEqual(view["rows"][0]["skystones"], 87)
         self.assertEqual(view["rows"][0]["bookmarks"], 5)
+        self.assertEqual(view["rows"][0]["evaluation"], self.worker.result["evaluation"])
+        self.assertFalse(view["rows"][0]["evaluationRecalculated"])
 
-    def test_unconfirmed_stop_is_visible_but_outside_legacy_totals(self):
+    def test_unconfirmed_stop_is_included_in_totals_only_when_requested(self):
         with patch("app.bookmarks.Device") as device_type, patch("app.bookmarks.BookmarkBot") as bot_type:
             device_type.return_value.is_running.return_value = True
             device_type.return_value.wait_for_adb.return_value = True
@@ -72,7 +81,42 @@ class BookmarkWorkerTests(unittest.TestCase):
             bot.end_reason = "结束前未确认本次刷新"
             self.worker.run()
         self.assertEqual(self.worker.result["status"], "待核实")
-        view = read_bookmark_history(self.root, 0, 50)
+        view = read_bookmark_history(self.root, 0, 50, latest_real=True)
+        self.assertEqual(view["rows"], [])
         self.assertEqual(view["summary"]["runs"], 0)
+        self.assertEqual(view["latestReal"]["status"], "待核实")
+        view = read_bookmark_history(self.root, 0, 50, include_abnormal=True, recent=500)
+        self.assertEqual(view["summary"]["runs"], 1)
+        self.assertEqual(view["summary"]["refreshes"], 2)
+        self.assertEqual(view["overview"]["trend"][0]["status"], "待核实")
         self.assertEqual(view["rows"][0]["refreshes"], 2)
         self.assertEqual(view["rows"][0]["reason"], bot.end_reason)
+
+    def test_luck_gates_clear_only_after_the_confirmed_sample_thresholds(self):
+        amounts = {"refreshes": 24, "bookmarks": 1, "medals": 1}
+        total = bookmark_evaluation(amounts)["total"]
+        self.assertFalse(total["rated"])
+        self.assertEqual(total["percentile"], "")
+        self.assertEqual(bookmark_evaluation({**amounts, "refreshes": 25})["total"]["gate"], "样本较少")
+        self.assertEqual(bookmark_evaluation({**amounts, "refreshes": 50})["total"]["gate"], "")
+
+    def test_history_prefers_saved_evaluation_and_recalculates_missing_values(self):
+        stats = {"refreshes": 50, "found": {"mul_誓约书签": 2, "mul_神秘奖牌": 1}}
+        with closing(DataStore(self.root)) as store:
+            run = store.start_run("real", 50, "test")
+            run.finish(stats, "completed")
+            saved = evaluate(50, 2, 1)
+            saved["total"].update(tier="旧评价", pct=66)
+            with store.connection:
+                store.connection.execute("UPDATE runs SET evaluation_json=? WHERE id=?", (json.dumps(saved), run.id))
+
+        row = read_bookmark_history(self.root, 0, 50)["rows"][0]
+        self.assertEqual(row["evaluation"]["total"]["percentile"], "66%")
+        self.assertEqual(row["evaluation"]["total"]["tier"], "旧评价")
+        self.assertFalse(row["evaluationRecalculated"])
+
+        with closing(DataStore(self.root)) as store, store.connection:
+            store.connection.execute("UPDATE runs SET evaluation_json=NULL WHERE id=?", (run.id,))
+        view = read_bookmark_history(self.root, 0, 50)
+        self.assertTrue(view["rows"][0]["evaluationRecalculated"])
+        self.assertEqual(view["rows"][0]["evaluation"], view["summary"]["evaluation"])

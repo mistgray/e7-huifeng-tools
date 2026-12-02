@@ -4,6 +4,7 @@ __pycache__/
 
 # 本机配置和凭据
 /config.json
+/start-toolbox.lnk
 config.local.*
 .env
 .env.*

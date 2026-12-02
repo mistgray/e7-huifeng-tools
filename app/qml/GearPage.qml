@@ -4,6 +4,7 @@ import QtQuick.Layouts
 
 ColumnLayout {
     id: page
+    signal settingsRequested
     required property Theme theme
     required property var equipment
     required property var toolbox
@@ -165,5 +166,6 @@ ColumnLayout {
         theme: page.theme
         toolbox: page.toolbox
         Layout.fillWidth: true
+        onSettingsRequested: page.settingsRequested()
     }
 }

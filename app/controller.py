@@ -1,6 +1,6 @@
 import ctypes
 from ctypes import wintypes
-from datetime import datetime, timedelta
+from datetime import datetime
 import json
 import logging
 from pathlib import Path
@@ -10,9 +10,12 @@ from uuid import uuid4
 
 from PySide6.QtCore import QIODevice, QObject, Property, QRect, QSaveFile, QTimer, QUrl, Signal, Slot
 
-from .bookmarks import BookmarkRequest, BookmarkWorker, DeviceQuery, read_bookmark_history, snapshot
+from bot.items import BOOKMARK_AMOUNT, BOOKMARK_PRICE, MEDAL_AMOUNT, MEDAL_PRICE
+from bot.luck import P_BK, P_MD
+
+from .bookmarks import BookmarkRequest, BookmarkWorker, DeviceQuery, bookmark_evaluation, read_bookmark_history, snapshot
 from .gear_acquisition import GearScanWorker, STEPS
-from .history import END_STATUS, PAGE_SIZE, TOTAL_FIELDS, DemoHistoryStore, display_record
+from .history import END_STATUS, PAGE_SIZE, RECENT_CHOICES, TOTAL_FIELDS, DemoHistoryStore, SimulationProgress, display_record
 
 THEMES = ("dark", "light")
 REFRESH_OPTIONS = (30, 50, 100)
@@ -45,24 +48,6 @@ def windows_animations_enabled():
     return False
 
 
-def sample_history():
-    today = datetime.now()
-    return [
-        {
-            "label": "上次示例刷取",
-            "time": (today - timedelta(days=1)).strftime("%m月%d日 %H:%M"),
-            "status": "已完成", "refreshes": 80, "target": 80,
-            "bookmarks": 35, "medals": 100, "skystones": 240, "sample": True,
-        },
-        {
-            "label": "较早的示例刷取",
-            "time": (today - timedelta(days=2)).strftime("%m月%d日 %H:%M"),
-            "status": "已停止", "refreshes": 42, "target": 50,
-            "bookmarks": 20, "medals": 50, "skystones": 126, "sample": True,
-        },
-    ]
-
-
 class DemoController(QObject):
     """Own the shared task state, regardless of which page is open."""
 
@@ -82,12 +67,21 @@ class DemoController(QObject):
         self._config = self._read_config()
         self._notify_on_completion = self._config.get("notify_on_completion") is not False
         stored_theme = self._config.get("theme")
-        self._theme = stored_theme if stored_theme in THEMES else "dark"
+        self._theme = stored_theme if stored_theme in THEMES else "light"
         self._animations_enabled = windows_animations_enabled()
         self._settings_error = ""
-        self._devices = []
-        self._device_path = ""
-        self._device_index = -1
+        saved_directory = self._config.get("mumu_dir")
+        saved_index = self._config.get("mumu_index")
+        self._device_path = saved_directory if isinstance(saved_directory, str) else ""
+        self._device_index = saved_index if self._device_path and type(saved_index) is int and saved_index >= 0 else -1
+        cached = self._config.get("mumu_instances")
+        self._devices = [
+            {"index": choice["index"], "label": choice["label"]} for choice in cached
+            if isinstance(choice, dict) and type(choice.get("index")) is int and choice["index"] >= 0
+            and isinstance(choice.get("label"), str)
+        ] if self._device_path and isinstance(cached, list) else []
+        if self._device_index >= 0 and all(choice["index"] != self._device_index for choice in self._devices):
+            self._devices.append({"index": self._device_index, "label": f"实例 {self._device_index}"})
         self._device_error = ""
         self._device_query = None
         self._worker = None
@@ -98,27 +92,26 @@ class DemoController(QObject):
         self._pending_gear_export = None
         self._run_mode = "simulation"
         self._real_stats = snapshot({})
+        self._real_evaluation = {}
         self._real_root = config_path.parent / "data" / "bookmarks"
-        self._history_mode = "simulation"
-        self._real_history = []
+        self._include_simulations = False
+        self._include_abnormal = True
+        self._recent_window = 500
+        self._history_overview_ready = False
         self._latest_real = {}
-        self._real_info = {
-            "mode": "real", "summary": dict.fromkeys(TOTAL_FIELDS, 0), "page": 0, "pages": 1,
-            "sample": False, "pending": False, "error": "",
-        }
-        self._samples = sample_history()
-        self._history = self._samples
-        self._latest_saved = self._samples[0]
+        self._history = []
         self._latest_result = {}
         self._pending_runs = []
+        self._simulation_error = ""
         self._history_info = {
             "summary": dict.fromkeys(TOTAL_FIELDS, 0), "page": 0, "pages": 1,
-            "mode": "simulation", "sample": True, "pending": False, "error": "",
+            "count": 0, "error": "", "overview": {"recent": {}, "trend": []},
         }
         self._store = DemoHistoryStore(config_path.parent / "data" / "demo-history.sqlite")
         self._phase = "idle"
         self._target = 0
         self._refreshes = 0
+        self._simulation = None
         self._step = 0
         self._status = ""
 
@@ -129,10 +122,8 @@ class DemoController(QObject):
         self._stop_timer.setSingleShot(True)
         self._stop_timer.setInterval(550)
         self._stop_timer.timeout.connect(self._finish_stopping)
-        self._load_history(0)
-        self._load_real_history(0)
-        if self._latest_real:
-            self._history_mode = "real"
+        self._save_simulation_history()
+        self._load_history(0, latest_real=True)
 
     def _read_config(self):
         try:
@@ -201,6 +192,10 @@ class DemoController(QObject):
     def refreshOptions(self):
         return list(REFRESH_OPTIONS)
 
+    @Property("QVariantMap", constant=True)
+    def dropRates(self):
+        return {"bookmarks": P_BK, "medals": P_MD}
+
     @Property(bool, constant=True)
     def fastPreference(self):
         return self._config.get("fast_mode") is not False
@@ -208,6 +203,16 @@ class DemoController(QObject):
     @Slot(int, result=int)
     def estimatedSkystones(self, refreshes):
         return refreshes * SKYSTONES_PER_REFRESH
+
+    @Slot(int, result="QVariantMap")
+    def bookmarkEstimate(self, refreshes):
+        if not valid_refresh_count(refreshes):
+            return {}
+        bookmarks = round(refreshes * P_BK, 2)
+        medals = round(refreshes * P_MD, 2)
+        return {"skystones": self.estimatedSkystones(refreshes),
+                "gold": round(bookmarks * BOOKMARK_PRICE + medals * MEDAL_PRICE),
+                "bookmarks": bookmarks, "medals": medals}
 
     @Slot(str, result=int)
     def parseRefreshCount(self, value):
@@ -230,26 +235,26 @@ class DemoController(QObject):
         if self._run_mode == "equipment":
             return {**self._gear_state, "mode": "equipment", "steps": len(STEPS)}
         if self._run_mode == "real":
-            return {**self._real_stats, "status": self._status, "target": self._target, "mode": "real"}
+            return {**self._real_stats, "status": self._status, "target": self._target, "mode": "real",
+                    "evaluation": self._real_evaluation}
+        counts = self._simulation.counts if self._simulation is not None else {"bookmarks": 0, "medals": 0}
         return {
             "status": self._status,
             "mode": "simulation",
             "refreshes": self._refreshes,
             "target": self._target,
-            "bookmarks": self._refreshes // 12 * 5,
-            "medals": self._refreshes // 32 * 50,
+            **counts,
+            "gold": counts["bookmarks"] * BOOKMARK_PRICE + counts["medals"] * MEDAL_PRICE,
             "skystones": self.estimatedSkystones(self._refreshes),
         }
 
     @Property("QVariantList", notify=historyChanged)
     def history(self):
-        return self._real_history if self._history_mode == "real" else self._history
+        return self._history
 
     @Property("QVariantMap", notify=historyChanged)
     def latestRecord(self):
-        if self._latest_result:
-            return self._latest_result
-        return max((self._latest_saved, self._latest_real), key=lambda record: record.get("sort_at", 0))
+        return self._latest_real
 
     @Property("QVariantMap", notify=runChanged)
     def latestResult(self):
@@ -257,77 +262,99 @@ class DemoController(QObject):
 
     @Property("QVariantMap", notify=historyChanged)
     def historyInfo(self):
-        return self._real_info if self._history_mode == "real" else self._history_info
+        return {**self._history_info, "includeSimulations": self._include_simulations,
+                "includeAbnormal": self._include_abnormal,
+                "recentWindow": self._recent_window, "pending": bool(self._pending_runs),
+                "error": self._simulation_error or self._history_info["error"]}
+
+    @Property("QVariantList", constant=True)
+    def recentWindows(self):
+        return list(RECENT_CHOICES)
 
     @Property(bool, notify=historyChanged)
     def resultPending(self):
         return self._run_mode == "simulation" and bool(self._pending_runs)
 
-    def _load_history(self, page):
+    def _save_simulation_history(self):
         try:
-            snapshot = self._store.load_page(page, self._pending_runs)
+            self._store.load_page(new_runs=self._pending_runs)
         except (OSError, sqlite3.Error, ValueError, KeyError) as error:
             logging.warning("Could not update simulation history: %s", error)
-            pending = bool(self._pending_runs)
-            self._history_info = {
-                **self._history_info,
-                "pending": pending,
-                "error": (
-                    "本次结算暂未写入历史。请检查数据目录后重试。"
-                    if pending else "无法读取刷取历史。请检查数据目录后重试。"
-                ),
-            }
+            self._simulation_error = ("本次结算暂未写入历史。请检查数据目录后重试。"
+                                      if self._pending_runs else "无法读取模拟记录，请检查数据目录。")
         else:
             self._pending_runs.clear()
-            self._history = snapshot.rows or self._samples
-            self._latest_saved = snapshot.latest or self._samples[0]
-            self._history_info = {
-                "summary": snapshot.summary, "page": snapshot.page, "pages": snapshot.page_count,
-                "mode": "simulation", "sample": not snapshot.summary["runs"], "pending": False, "error": "",
-            }
-        self.historyChanged.emit()
+            self._simulation_error = ""
 
-    def _load_real_history(self, page):
+    def _load_history(self, page, *, overview=False, latest_real=False):
         try:
-            view = read_bookmark_history(self._real_root, max(0, page), PAGE_SIZE)
+            view = read_bookmark_history(
+                self._real_root, max(0, page), PAGE_SIZE,
+                simulations=self._store.path if self._include_simulations else None,
+                include_abnormal=self._include_abnormal,
+                recent=self._recent_window if overview else None, latest_real=latest_real,
+            )
         except (OSError, sqlite3.Error, ValueError, KeyError):
             logging.exception("Could not read bookmark history")
-            self._real_info = {**self._real_info, "error": "无法读取真实刷取历史，请检查数据目录。"}
+            self._history_info["error"] = "无法读取刷取历史，请检查数据目录。"
+            if overview:
+                self._history_overview_ready = False
+                self._history = []
+                self._history_info.update(summary=dict.fromkeys(TOTAL_FIELDS, 0), page=0, pages=1, count=0,
+                                          overview={"recent": {}, "trend": []})
         else:
-            self._real_history = view["rows"]
-            if not view["page"]:
-                self._latest_real = self._real_history[0] if self._real_history else {}
-            self._real_info = {
-                "mode": "real", "summary": view["summary"], "page": view["page"], "pages": view["pages"],
-                "sample": False, "pending": False, "error": "",
-            }
+            self._history = view["rows"]
+            self._history_info.update({key: view[key] for key in ("summary", "page", "pages", "count")})
+            self._history_info["error"] = ""
+            if latest_real:
+                self._latest_real = view["latestReal"]
+            if overview:
+                self._history_info["overview"] = view["overview"]
+                self._history_overview_ready = True
         self.historyChanged.emit()
 
-    @Slot(str)
-    def selectHistoryMode(self, mode):
-        if mode not in ("simulation", "real") or mode == self._history_mode:
-            return
-        self._history_mode = mode
-        self.showHistoryPage(0)
+    @Slot(bool)
+    def setHistoryIncludeSimulations(self, enabled):
+        if enabled != self._include_simulations:
+            self._include_simulations = enabled
+            self._load_history(0, overview=True)
+
+    @Slot(bool)
+    def setHistoryIncludeAbnormal(self, enabled):
+        if enabled != self._include_abnormal:
+            self._include_abnormal = enabled
+            self._load_history(0, overview=True)
+
+    @Slot(int)
+    def setHistoryRecent(self, count):
+        if count in RECENT_CHOICES and count != self._recent_window:
+            self._recent_window = count
+            self._load_history(self._history_info["page"], overview=True)
+
+    @Slot()
+    def prepareHistory(self):
+        if not self._history_overview_ready:
+            self._load_history(self._history_info["page"], overview=True)
 
     @Slot(int)
     def showHistoryPage(self, page):
-        if self._history_mode == "real":
-            self._load_real_history(page)
-        else:
-            self._load_history(page)
+        refresh_overview = not self._history_overview_ready or bool(self._simulation_error or self._history_info["error"])
+        if self._simulation_error:
+            self._save_simulation_history()
+        self._load_history(page, overview=refresh_overview)
 
     @Property("QVariantMap", notify=devicesChanged)
     def deviceInfo(self):
         return {
             "checking": self._device_query is not None, "choices": self._devices,
             "directory": self._device_path, "selected": self._device_index, "error": self._device_error,
+            "selectedLabel": next((choice["label"] for choice in self._devices
+                                   if choice["index"] == self._device_index), ""),
         }
 
     @Slot()
     def discoverDevices(self):
-        directory = self._config.get("mumu_dir")
-        self._begin_device_query(directory if isinstance(directory, str) else "")
+        self._begin_device_query(self._device_path)
 
     @Slot(QUrl)
     def discoverDevicesAt(self, folder):
@@ -337,7 +364,7 @@ class DemoController(QObject):
     def _begin_device_query(self, directory):
         if self.busy or self._device_query is not None:
             return
-        self._devices, self._device_path, self._device_index, self._device_error = [], "", -1, ""
+        self._device_error = ""
         self._device_query = DeviceQuery(directory, self)
         self._device_query.finished.connect(self._devices_ready)
         self.devicesChanged.emit()
@@ -350,21 +377,29 @@ class DemoController(QObject):
         self._device_query = None
         query.deleteLater()
         self._device_error = result.get("error", "")
-        self._device_path = result.get("directory", "")
-        self._devices = result.get("choices", [])
-        if len(self._devices) == 1:
-            self._device_index = self._devices[0]["index"]
-        elif self._device_path and self._device_path == self._config.get("mumu_dir"):
-            saved_index = self._config.get("mumu_index")
-            if type(saved_index) is int and any(device["index"] == saved_index for device in self._devices):
-                self._device_index = saved_index
+        if not self._device_error:
+            directory, choices = result["directory"], result["choices"]
+            previous = self._device_index if self._device_path and Path(self._device_path) == Path(directory) else -1
+            if previous >= 0:
+                selected = previous if any(choice["index"] == previous for choice in choices) else -1
+            else:
+                selected = choices[0]["index"] if len(choices) == 1 else -1
+            self._device_path, self._devices, self._device_index = directory, choices, selected
+            self._save_device_settings()
         self.devicesChanged.emit()
 
     @Slot(int)
     def selectDevice(self, index):
-        if not self.busy and any(device["index"] == index for device in self._devices):
+        if not self.busy and self._device_query is None and any(device["index"] == index for device in self._devices):
             self._device_index = index
+            self._save_device_settings()
             self.devicesChanged.emit()
+
+    def _save_device_settings(self):
+        self._save_config(
+            {"mumu_dir": self._device_path, "mumu_index": self._device_index, "mumu_instances": self._devices},
+            "MuMu 设置未能保存，请检查程序目录。",
+        )
 
     @Property("QVariantMap", notify=gearSettingsChanged)
     def gearSettings(self):
@@ -402,7 +437,6 @@ class DemoController(QObject):
             self.gearSettingsChanged.emit()
             return False
         config = {"mumu_index": self._device_index, "mumu_dir": self._device_path}
-        self._save_config(config, "MuMu 设置未能保存，请检查程序目录。")
         self._pending_gear_export = None
         return self._run_gear_worker(GearScanWorker(config, self._fribbels, self._real_root.parent, self))
 
@@ -457,7 +491,7 @@ class DemoController(QObject):
                 or not self._device_path or not valid_refresh_count(target)):
             return False
         self._save_config(
-            {"mumu_dir": self._device_path, "mumu_index": self._device_index, "fast_mode": fast},
+            {"fast_mode": fast},
             "刷取设置未能保存，请检查程序目录是否可写。",
         )
         request = BookmarkRequest(self._device_path, self._device_index, target, fast)
@@ -468,6 +502,7 @@ class DemoController(QObject):
         self._target = target
         self._status = "正在核对 MuMu 设备"
         self._real_stats = snapshot({})
+        self._real_evaluation = bookmark_evaluation(self._real_stats)
         self.runChanged.emit()
         self._worker.start()
         return True
@@ -480,6 +515,8 @@ class DemoController(QObject):
             self._status = updates["status"]
         if "refreshes" in updates:
             self._real_stats = {key: updates[key] for key in self._real_stats}
+        if "evaluation" in updates:
+            self._real_evaluation = updates["evaluation"]
         self.runChanged.emit()
 
     @Slot()
@@ -492,8 +529,8 @@ class DemoController(QObject):
         self._latest_result = result
         self._status = result["status"]
         self._real_stats = {key: result[key] for key in ("refreshes", "bookmarks", "medals", "skystones", "gold")}
-        self._history_mode = "real"
-        self._load_real_history(0)
+        self._real_evaluation = result.get("evaluation", {})
+        self._load_history(0, overview=self._history_overview_ready, latest_real=True)
         self.runChanged.emit()
         if self._notify_on_completion and self._status == "已完成":
             self.completionReady.emit("real", "刷取已完成", f"本次刷新 {result['refreshes']:,} 次。")
@@ -507,6 +544,7 @@ class DemoController(QObject):
         self._status = "模拟刷取中"
         self._target = target
         self._refreshes = self._step = 0
+        self._simulation = SimulationProgress()
         self._tick_timer.start()
         self.runChanged.emit()
         return True
@@ -533,6 +571,7 @@ class DemoController(QObject):
         self._step += 1
         steps = min(self._target, DEMO_STEPS)
         self._refreshes = self._target * self._step // steps
+        self._simulation.advance(self._refreshes)
         if self._step == steps:
             self._finish("completed")
         else:
@@ -551,11 +590,18 @@ class DemoController(QObject):
             "run_id": uuid4().hex,
             "ended_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "status": status,
+            "bookmarks": self._simulation.counts["bookmarks"] * BOOKMARK_AMOUNT,
+            "medals": self._simulation.counts["medals"] * MEDAL_AMOUNT,
+            "stats_json": json.dumps({"simulation_hits": self._simulation.recent_hits()}),
         }
         self._latest_result = display_record(record)
-        self._history_mode = "simulation"
+        self._latest_result["evaluation"] = bookmark_evaluation(self._latest_result)
         self._pending_runs.append(record)
-        self._load_history(0)
+        self._save_simulation_history()
+        if self._include_simulations:
+            self._load_history(0, overview=self._history_overview_ready)
+        else:
+            self.historyChanged.emit()
         self.runChanged.emit()
         if self._notify_on_completion and status == "completed":
             self.completionReady.emit("simulation", "模拟刷取已完成", f"本次模拟刷新 {self._refreshes:,} 次。")

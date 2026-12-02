@@ -11,9 +11,18 @@ ApplicationWindow {
     property string page: "home"
     property int plannedRefreshes: 100
     property string customRefreshText: ""
+    property string simulationRefreshText: "30"
     property var selectedRecord: null
+    property string resultOriginPage: "history"
+    property real resultOriginScroll: 0
+    property point resultHistoryPosition: Qt.point(0, 0)
+    property int resultHistoryRow: -1
     property bool fastMode: window.toolbox.fastPreference
     property bool closeAfterTask: false
+    property bool startupPending: false
+    property bool completionPending: false
+    property bool finishedTaskDismissed: false
+    readonly property Item startupSurface: titleBar.parent
     readonly property int gutter: width >= 850 ? 28 : 18
     signal completionPresentationRequested()
 
@@ -25,7 +34,7 @@ ApplicationWindow {
     minimumHeight: 460
     flags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowSystemMenuHint
            | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint | Qt.WindowCloseButtonHint
-    visible: true
+    visible: false
     color: colors.canvas
     palette.window: colors.canvas
     palette.windowText: colors.ink
@@ -40,18 +49,82 @@ ApplicationWindow {
         animations: window.toolbox.animationsEnabled
     }
 
-    NumberAnimation {
+    ParallelAnimation {
         id: startupReveal
-        target: window
-        property: "opacity"
-        from: 0
-        to: 1
-        duration: 210
-        easing.type: Easing.OutCubic
+        onFinished: window.showCompletion()
+        NumberAnimation {
+            target: window.startupSurface; property: "opacity"; to: 1
+            duration: 250; easing.type: Easing.OutCubic
+        }
+        NumberAnimation {
+            target: window.startupSurface; property: "scale"; to: 1
+            duration: 365; easing.type: Easing.OutCubic
+        }
+        NumberAnimation {
+            target: window.startupSurface; property: "y"; to: 0
+            duration: 365; easing.type: Easing.OutCubic
+        }
     }
     Component.onCompleted: {
-        if (window.toolbox.startupAnimationEnabled)
+        if (toolbox.startupAnimationEnabled) {
+            startupSurface.opacity = 0.85
+            startupSurface.scale = 0.976
+            startupSurface.y = 13
+            startupPending = true
+        }
+    }
+
+    function revealStartup() {
+        if (!startupPending)
+            return
+        startupPending = false
+        if (toolbox.startupAnimationEnabled) {
             startupReveal.start()
+        } else {
+            startupSurface.opacity = 1
+            startupSurface.scale = 1
+            startupSurface.y = 0
+        }
+    }
+
+    function showCompletion() {
+        if (!completionPending || closeAfterTask || startupPending || startupReveal.running
+                || !visible || visibility === Window.Minimized)
+            return
+        completionPending = false
+        completionFallback.stop()
+        taskCompleted.open()
+    }
+
+    function afterPresentationFrame() {
+        revealStartup()
+        if (active)
+            showCompletion()
+    }
+
+    Connections {
+        target: window.startupPending || window.completionPending ? window : null
+        function onFrameSwapped() { Qt.callLater(window.afterPresentationFrame) }
+    }
+    Timer {
+        interval: 1000
+        running: window.startupPending && window.visible
+        onTriggered: window.revealStartup()
+    }
+    Timer {
+        id: completionFallback
+        interval: 300
+        onTriggered: window.showCompletion()
+    }
+    onActiveChanged: {
+        if (active && completionPending)
+            update()
+    }
+    onVisibilityChanged: {
+        if (window.completionPending && window.visible && window.visibility !== Window.Minimized) {
+            completionFallback.restart()
+            update()
+        }
     }
 
     function focusPage() {
@@ -64,7 +137,11 @@ ApplicationWindow {
     }
 
     function showPage(destination, focusContent) {
+        if (destination === "gear" && toolbox.run.mode === "equipment")
+            dismissFinishedTask()
         if (window.page !== destination) {
+            if (destination === "history")
+                toolbox.prepareHistory()
             window.page = destination
             scroller.contentY = 0
         }
@@ -72,9 +149,62 @@ ApplicationWindow {
             Qt.callLater(window.focusPage)
     }
 
-    function showRecord(record) {
+    function showRecord(record, index) {
+        if (window.page !== "result") {
+            window.resultOriginPage = window.page
+            window.resultOriginScroll = scroller.contentY
+            if (window.page === "history")
+                window.resultHistoryPosition = pageLoader.item.viewPosition
+            window.resultHistoryRow = Number.isInteger(index) ? index : -1
+        }
         window.selectedRecord = record
         window.showPage("result", true)
+    }
+
+    function returnFromResult() {
+        const destination = window.resultOriginPage
+        const position = window.resultOriginScroll
+        const row = window.resultHistoryRow
+        const record = window.selectedRecord
+        const historyPosition = window.resultHistoryPosition
+        window.showPage(destination, false)
+        Qt.callLater(() => {
+            if (window.page !== destination || !pageLoader.item)
+                return
+            pageLoader.item.forceActiveFocus(Qt.TabFocusReason)
+            window.scrollTo(position)
+            if (destination === "history")
+                pageLoader.item.restorePosition(historyPosition, row, record)
+        })
+    }
+
+    function scrollTo(position) {
+        scroller.cancelFlick()
+        scroller.contentY = Math.max(0, Math.min(position, scroller.contentHeight - scroller.height))
+    }
+
+    function showHistory(mode) {
+        if (mode === "simulation")
+            toolbox.setHistoryIncludeSimulations(true)
+        showPage("history", true)
+    }
+
+    function dismissFinishedTask() {
+        if (toolbox.phase === "finished") {
+            finishedTaskDismissed = true
+            completionPending = false
+            completionFallback.stop()
+        }
+    }
+
+    function viewTaskResult() {
+        if (toolbox.phase !== "finished")
+            return
+        dismissFinishedTask()
+        if (toolbox.run.mode === "equipment")
+            showPage("gear", true)
+        else
+            showRecord(toolbox.latestResult)
     }
 
     function toggleMaximized() {
@@ -99,7 +229,14 @@ ApplicationWindow {
     }
     Connections {
         target: window.toolbox
-        function onRunChanged() { window.finishPendingClose() }
+        function onRunChanged() {
+            if (window.toolbox.busy) {
+                window.finishedTaskDismissed = false
+                window.completionPending = false
+                completionFallback.stop()
+            }
+            window.finishPendingClose()
+        }
         function onDevicesChanged() { window.finishPendingClose() }
         function onCompletionReady(mode, title, detail) {
             if (window.closeAfterTask)
@@ -107,8 +244,10 @@ ApplicationWindow {
             taskCompleted.gearTask = mode === "equipment"
             taskCompleted.title = title
             taskCompleted.detail = detail
+            window.completionPending = true
             window.completionPresentationRequested()
-            taskCompleted.open()
+            completionFallback.restart()
+            window.update()
         }
     }
 
@@ -118,16 +257,10 @@ ApplicationWindow {
         theme: colors
         toolbox: window.toolbox
         preferredWidth: 390
-        animateEntrance: true
         property bool gearTask: false
         property string detail: ""
         onOpened: dismissCompletion.forceActiveFocus(Qt.TabFocusReason)
-        onAccepted: {
-            if (gearTask)
-                window.showPage("gear", true)
-            else
-                window.showRecord(window.toolbox.latestResult)
-        }
+        onAccepted: window.viewTaskResult()
 
         body: RowLayout {
             spacing: 12
@@ -179,6 +312,9 @@ ApplicationWindow {
         if (!parentItem || control.height + 16 > scroller.height)
             return
 
+        if (window.page === "history")
+            pageLoader.item.revealFocus(control)
+
         const top = control.mapToItem(scroller.contentItem, 0, 0).y
         const bottom = top + control.height
         if (top < scroller.contentY + 8)
@@ -191,6 +327,7 @@ ApplicationWindow {
     onActiveFocusItemChanged: Qt.callLater(window.revealFocusedControl)
 
     header: Rectangle {
+        id: titleBar
         objectName: "appTitlebar"
         implicitHeight: chromeContent.implicitHeight + 1
         color: colors.titlebar
@@ -276,57 +413,28 @@ ApplicationWindow {
                         onDoubleClicked: window.toggleMaximized()
                     }
                 }
-                Icon { name: "monitor"; color: colors.muted; visible: window.width >= 740 }
-                UiText {
+                ActionButton {
+                    objectName: "titleMuMuSettingsButton"
                     theme: colors
+                    appearance: "link"
+                    glyph: "monitor"
                     text: window.toolbox.deviceInfo.selected < 0
-                        ? "MuMu · 待检测" : "MuMu · 实例 " + window.toolbox.deviceInfo.selected
-                    color: colors.muted
-                    font.pixelSize: 13
+                        ? "MuMu · 未设置" : "MuMu · 实例 " + window.toolbox.deviceInfo.selected
+                    Accessible.name: text + "，打开设备设置"
+                    onClicked: window.showPage("settings", true)
                 }
-                Rectangle {
-                    implicitWidth: demoLabel.implicitWidth + 15
-                    implicitHeight: 25
-                    radius: 5
-                    color: colors.raised
-                    visible: window.width >= 785
-                    UiText {
-                        id: demoLabel
-                        anchors.centerIn: parent
-                        theme: colors
-                        text: window.toolbox.run.mode === "equipment" ? "装备获取"
-                            : window.toolbox.run.mode === "real" ? "真实刷取" : "刷取演示"
-                        color: colors.muted
-                        font.pixelSize: 12
-                    }
-                }
-                Rectangle {
-                    implicitWidth: themeButtons.implicitWidth + 6
-                    implicitHeight: themeButtons.implicitHeight + 6
-                    radius: 9
-                    color: colors.canvas
-                    border.color: colors.line
-                    RowLayout {
-                        id: themeButtons
-                        anchors.centerIn: parent
-                        spacing: 2
-                        ActionButton {
-                            objectName: "darkThemeButton"
-                            theme: colors
-                            appearance: "segment"
-                            text: "深色"
-                            selected: colors.dark
-                            onClicked: window.toolbox.setTheme("dark")
-                        }
-                        ActionButton {
-                            objectName: "lightThemeButton"
-                            theme: colors
-                            appearance: "segment"
-                            text: "浅色"
-                            selected: !colors.dark
-                            onClicked: window.toolbox.setTheme("light")
-                        }
-                    }
+                ActionButton {
+                    objectName: "themeToggleButton"
+                    theme: colors
+                    appearance: "link"
+                    implicitWidth: 39
+                    implicitHeight: 38
+                    glyph: colors.dark ? "moon" : "sun"
+                    Accessible.name: colors.dark ? "切换到浅色主题" : "切换到深色主题"
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 650
+                    ToolTip.text: "切换主题"
+                    onClicked: window.toolbox.setTheme(colors.dark ? "light" : "dark")
                 }
                 WindowButtons {
                     owner: window
@@ -356,7 +464,8 @@ ApplicationWindow {
                             { page: "home", label: "首页", glyph: "home" },
                             { page: "shop", label: "秘密商店", glyph: "shop" },
                             { page: "gear", label: "装备评分", glyph: "diamond" },
-                            { page: "history", label: "刷取历史", glyph: "history" }
+                            { page: "history", label: "刷取历史", glyph: "history" },
+                            { page: "settings", label: "设置", glyph: "settings" }
                         ]
                         delegate: ActionButton {
                             required property var modelData
@@ -411,16 +520,41 @@ ApplicationWindow {
 
         Loader {
             id: pageLoader
+            objectName: "pageLoader"
+            property bool loadedFirstPage: false
             x: window.gutter
             y: 25
             width: Math.max(0, scroller.width - 2 * window.gutter)
             height: item ? item.implicitHeight : 0
+            transform: Translate { id: pageShift }
+            ParallelAnimation {
+                id: pageReveal
+                NumberAnimation {
+                    target: pageLoader; property: "opacity"; from: 0.71; to: 1
+                    duration: 200; easing.type: Easing.OutCubic
+                }
+                NumberAnimation {
+                    target: pageShift; property: "y"; from: 10; to: 0
+                    duration: 235; easing.type: Easing.OutCubic
+                }
+            }
+            onLoaded: {
+                if (loadedFirstPage && colors.animations)
+                    pageReveal.restart()
+                else {
+                    pageReveal.stop()
+                    opacity = 1
+                    pageShift.y = 0
+                }
+                loadedFirstPage = true
+            }
             sourceComponent: {
                 switch (window.page) {
                 case "shop": return shopPage
                 case "gear": return gearPage
                 case "history": return historyPage
                 case "result": return resultPage
+                case "settings": return settingsPage
                 default: return homePage
                 }
             }
@@ -430,7 +564,7 @@ ApplicationWindow {
     footer: Rectangle {
         id: taskBar
         objectName: "globalTaskBar"
-        visible: window.toolbox.phase !== "idle"
+        visible: window.toolbox.phase !== "idle" && !window.finishedTaskDismissed
         height: visible ? 70 : 0
         color: colors.chrome
         readonly property var snapshot: window.toolbox.run
@@ -495,7 +629,7 @@ ApplicationWindow {
                     ? (taskBar.finished && taskBar.snapshot.outcome === "saved"
                        ? taskBar.snapshot.steps : Math.max(0, taskBar.snapshot.step - 1))
                     : taskBar.snapshot.refreshes
-                Accessible.name: "已确认刷取次数"
+                Accessible.name: taskBar.gearTask ? "装备获取进度" : "已确认刷取次数"
                 background: Rectangle {
                     implicitHeight: 8
                     radius: height / 2
@@ -525,14 +659,39 @@ ApplicationWindow {
                 glyph: taskBar.finished ? "" : "stop"
                 endGlyph: taskBar.finished ? "arrow" : ""
                 onClicked: {
-                    if (taskBar.finished) {
-                        if (taskBar.gearTask)
-                            window.showPage("gear", true)
-                        else
-                            window.showRecord(window.toolbox.latestResult)
-                    }
+                    if (taskBar.finished)
+                        window.viewTaskResult()
                     else if (!taskBar.stopping)
                         window.toolbox.stop()
+                }
+            }
+            ToolButton {
+                id: dismissTaskBarButton
+                objectName: "dismissTaskBarButton"
+                visible: taskBar.finished
+                implicitWidth: 29
+                implicitHeight: 34
+                focusPolicy: Qt.StrongFocus
+                hoverEnabled: true
+                Accessible.name: "关闭任务进度条"
+                ToolTip.visible: hovered
+                ToolTip.delay: 600
+                ToolTip.text: "关闭进度条"
+                background: Item {}
+                contentItem: Item {
+                    Icon {
+                        anchors.centerIn: parent
+                        width: 16
+                        height: 16
+                        name: "close"
+                        color: dismissTaskBarButton.hovered || dismissTaskBarButton.visualFocus ? colors.accent : colors.muted
+                    }
+                }
+                Keys.onReturnPressed: click()
+                Keys.onEnterPressed: click()
+                onClicked: {
+                    window.dismissFinishedTask()
+                    Qt.callLater(window.focusPage)
                 }
             }
         }
@@ -543,7 +702,12 @@ ApplicationWindow {
         HomePage {
             theme: colors
             latest: window.toolbox.latestRecord
-            onOpenTool: destination => window.showPage(destination, true)
+            onOpenTool: destination => {
+                if (destination === "history")
+                    window.showHistory("real")
+                else
+                    window.showPage(destination, true)
+            }
         }
     }
     Component {
@@ -553,6 +717,7 @@ ApplicationWindow {
             toolbox: window.toolbox
             target: window.plannedRefreshes
             customText: window.customRefreshText
+            simulationText: window.simulationRefreshText
             fastMode: window.fastMode
             onSelectTarget: target => {
                 window.customRefreshText = ""
@@ -563,15 +728,17 @@ ApplicationWindow {
                 window.plannedRefreshes = window.toolbox.parseRefreshCount(value)
             }
             onChangeFastMode: enabled => { window.fastMode = enabled }
-            onStartRequested: {
-                if (window.toolbox.start(window.plannedRefreshes))
+            onEditSimulation: value => { window.simulationRefreshText = value }
+            onStartRequested: count => {
+                if (window.toolbox.start(count))
                     taskAction.forceActiveFocus(Qt.TabFocusReason)
             }
             onStartBookmarksRequested: {
                 if (window.toolbox.startBookmarks(window.plannedRefreshes, window.fastMode))
                     taskAction.forceActiveFocus(Qt.TabFocusReason)
             }
-            onHistoryRequested: window.showPage("history", true)
+            onHistoryRequested: window.showHistory(window.toolbox.run.mode)
+            onSettingsRequested: window.showPage("settings", true)
         }
     }
     Component {
@@ -580,6 +747,14 @@ ApplicationWindow {
             theme: colors
             equipment: window.equipment
             toolbox: window.toolbox
+            onSettingsRequested: window.showPage("settings", true)
+        }
+    }
+    Component {
+        id: settingsPage
+        SettingsPage {
+            theme: colors
+            toolbox: window.toolbox
         }
     }
     Component {
@@ -587,40 +762,61 @@ ApplicationWindow {
         HistoryPage {
             theme: colors
             toolbox: window.toolbox
-            onOpenRecord: record => window.showRecord(record)
+            viewportHeight: scroller.height - pageLoader.y - window.gutter
+            onOpenRecord: (record, index) => window.showRecord(record, index)
         }
     }
     Component {
         id: resultPage
         ColumnLayout {
-            id: settlement
             spacing: 20
 
             function focusFirst() {
-                backToHistory.forceActiveFocus(Qt.TabFocusReason)
+                resultBack.forceActiveFocus(Qt.TabFocusReason)
             }
 
-            NumberAnimation {
-                id: reveal
-                target: settlement
-                property: "opacity"
-                from: 0.84
-                to: 1
-                duration: 150
-                easing.type: Easing.OutCubic
-            }
-            Component.onCompleted: {
-                if (colors.animations)
-                    reveal.start()
-            }
-
-            PageHeading {
-                theme: colors
-                title: "刷取结算"
-                summary: window.selectedRecord.time + " · " + window.selectedRecord.status
-                         + (window.selectedRecord.sample ? " · 示例任务"
-                            : window.selectedRecord.mode === "real" ? " · 真实任务" : " · 模拟任务")
+            RowLayout {
                 Layout.fillWidth: true
+                spacing: 12
+
+                ActionButton {
+                    id: resultBack
+                    objectName: "resultBack"
+                    theme: colors
+                    appearance: "link"
+                    glyph: "back"
+                    text: "返回"
+                    Layout.alignment: Qt.AlignTop
+                    Accessible.name: window.resultOriginPage === "history" ? "返回刷取历史" : "返回上一页"
+                    background: Rectangle {
+                        objectName: "resultBackBackground"
+                        implicitWidth: 32
+                        implicitHeight: 34
+                        radius: 11
+                        color: colors.wash
+                        opacity: Math.max(resultBack.feedbackOpacity, resultBack.visualFocus ? 0.65 : 0)
+                        scale: resultBack.feedbackScale
+                        transform: Translate { y: resultBack.feedbackOffset }
+                    }
+                    onClicked: window.returnFromResult()
+                }
+                PageHeading {
+                    theme: colors
+                    title: "刷取结算"
+                    summary: window.selectedRecord.time + " · " + window.selectedRecord.status
+                             + (window.selectedRecord.mode === "simulation" ? " · 模拟刷取" : "")
+                    Layout.fillWidth: true
+                }
+                ActionButton {
+                    objectName: "resultViewHistory"
+                    theme: colors
+                    appearance: "link"
+                    text: "查看历史"
+                    endGlyph: "arrow"
+                    visible: window.resultOriginPage !== "history"
+                    Layout.alignment: Qt.AlignTop
+                    onClicked: window.showHistory(window.selectedRecord.mode)
+                }
             }
             UiText {
                 theme: colors
@@ -630,27 +826,10 @@ ApplicationWindow {
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
             }
-            Metrics {
+            SettlementSummary {
                 theme: colors
                 stats: window.selectedRecord
                 Layout.fillWidth: true
-            }
-            RowLayout {
-                spacing: 10
-                ActionButton {
-                    id: backToHistory
-                    theme: colors
-                    appearance: "primary"
-                    text: "查看历史"
-                    endGlyph: "arrow"
-                    onClicked: window.showPage("history", true)
-                }
-                ActionButton {
-                    theme: colors
-                    text: window.selectedRecord.mode === "real" ? "返回刷取" : "再模拟一次"
-                    enabled: !window.toolbox.busy
-                    onClicked: window.showPage("shop", true)
-                }
             }
         }
     }

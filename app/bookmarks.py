@@ -8,6 +8,8 @@ from PySide6.QtCore import QLockFile, QThread, Signal
 from bot import paths
 from bot.bot import BookmarkBot, BotStopped
 from bot.device import Device
+from bot.history import evaluate, record_evaluation
+from bot.luck import fmt_pct
 from bot.mumu import MuMuError, installation_files, list_instances
 from bot.records import DataStore
 
@@ -36,6 +38,20 @@ def snapshot(stats):
         "skystones": stats.get("spent_diamond", 0),
         "gold": stats.get("spent_gold", 0),
     }
+
+
+def display_evaluation(evaluation):
+    return {key: _display_rating(evaluation[key]) for key in ("total", "bookmarks", "medals")}
+
+
+def _display_rating(value):
+    return {"rated": value["rated"], "tier": value["tier"], "color": value["color"], "pct": value["pct"],
+            "percentile": fmt_pct(value["pct"]) if value["rated"] else "",
+            "gate": value["gate"] if isinstance(value.get("gate"), str) else ""}
+
+
+def bookmark_evaluation(amounts):
+    return display_evaluation(evaluate(amounts["refreshes"], amounts["bookmarks"], amounts["medals"]))
 
 
 def time_label(moment):
@@ -111,6 +127,7 @@ class BookmarkWorker(QThread):
         self.data_root = data_root
         self.stop_event = Event()
         self.result = {}
+        self._evaluation_input = None
 
     def _check_stop(self):
         if self.stop_event.is_set():
@@ -129,7 +146,12 @@ class BookmarkWorker(QThread):
             self._stage("正在刷取秘密商店")
 
     def _confirmed(self, amounts):
-        self.updated.emit({**amounts, "status": "正在刷取秘密商店"})
+        progress = {**amounts, "status": "正在刷取秘密商店"}
+        evaluation_input = (amounts["refreshes"], amounts["bookmarks"], amounts["medals"])
+        if evaluation_input != self._evaluation_input:
+            progress["evaluation"] = bookmark_evaluation(amounts)
+            self._evaluation_input = evaluation_input
+        self.updated.emit(progress)
 
     def run(self):
         request = self.request
@@ -218,38 +240,69 @@ class BookmarkWorker(QThread):
         visible_reason = reason
         if not visible_reason and stats.get("stop_cause") == "insufficient_skystones":
             visible_reason = "天空石不足，已停止。"
+        amounts = snapshot(stats)
         self.result = {
-            **snapshot(stats), "target": request.target, "mode": "real", "sample": False,
+            **amounts, "target": request.target, "mode": "real", "sample": False,
             "time": time_label(started), "status": result_label(status, reason),
-            "reason": visible_reason, "label": "真实刷取",
+            "reason": visible_reason, "label": "秘密商店",
+            "evaluation": bookmark_evaluation(amounts),
         }
 
 
-def read_bookmark_history(data_root, page, page_size):
-    empty = {
-        "rows": [], "pages": 1, "page": 0,
-        "summary": dict.fromkeys(("runs", "refreshes", "bookmarks", "medals", "skystones", "gold"), 0),
-    }
-    if not (data_root / "history.sqlite").is_file():
-        return empty
-    store = DataStore(data_root)
-    try:
-        view = store.history_page(include_abnormal=True, limit=page_size, offset=page * page_size)
-        pages = max(1, (view["count"] + page_size - 1) // page_size)
-        if page >= pages:
-            page = pages - 1
-            view = store.history_page(include_abnormal=True, limit=page_size, offset=page * page_size)
-    finally:
-        store.close()
-    rows = [{
-        "label": "真实刷取", "mode": "real", "sample": False,
+def _history_row(row):
+    evaluation, saved = record_evaluation(row)
+    simulated = row["mode"] == "simulation"
+    return {
+        "label": "模拟刷取" if simulated else "秘密商店", "mode": row["mode"], "sample": False,
         "time": time_label(datetime.fromisoformat(row["started_at"])),
         "sort_at": datetime.fromisoformat(row["ended_at"] or row["started_at"]).timestamp(),
         "status": result_label(row["status"], row["error"]), "reason": row["error"],
         "refreshes": row["refreshes"], "bookmarks": row["bookmarks"], "medals": row["medals"],
         "skystones": row["diamonds"], "gold": row["gold"],
-    } for row in view["rows"]]
+        "evaluation": display_evaluation(evaluation),
+        "evaluationRecalculated": not simulated and not saved and row["refreshes"] > 0,
+    }
+
+
+def read_bookmark_history(data_root, page, page_size, *, simulations=None, recent=None,
+                          include_abnormal=False, latest_real=False):
+    empty = {
+        "rows": [], "pages": 1, "page": 0, "count": 0, "latestReal": {},
+        "overview": {"recent": {"target": recent or 500, "refreshes": 0}, "trend": []},
+        "summary": dict.fromkeys(("runs", "refreshes", "bookmarks", "medals", "skystones", "gold"), 0),
+    }
+    if not (data_root / "history.sqlite").is_file() and not (simulations and simulations.is_file()):
+        return empty
+    store = DataStore(data_root)
+    try:
+        if simulations and simulations.is_file():
+            store.include_simulation_history(simulations)
+        with store.history_snapshot():
+            filters = {"include_abnormal": include_abnormal, "include_simulation": simulations is not None}
+            view = store.history_page(limit=page_size, offset=page * page_size, **filters)
+            pages = max(1, (view["count"] + page_size - 1) // page_size)
+            if page >= pages:
+                page = pages - 1
+                view = store.history_page(limit=page_size, offset=page * page_size, **filters)
+            overview = empty["overview"]
+            if recent is not None:
+                measured = store.history_overview(recent=recent, **filters)
+                recent_data = measured["recent"]
+                overview = {
+                    "recent": {**recent_data, "evaluation": display_evaluation(recent_data["evaluation"])},
+                    "trend": [{"time": time_label(datetime.fromisoformat(point["started_at"])), "mode": point["mode"],
+                               "status": result_label(point["status"], point["error"]),
+                               "refreshes": point["refreshes"], "recentRefreshes": point["recent_sample"]["refreshes"],
+                               "single": _display_rating(point["single"]), "recent": _display_rating(point["recent"])}
+                              for point in measured["trend"]],
+                }
+            latest = store.latest_real_run() if latest_real else None
+    finally:
+        store.close()
     total = view["summary"]
     summary = {field: total[field] for field in ("runs", "refreshes", "bookmarks", "medals", "gold")}
     summary["skystones"] = total["diamonds"]
-    return {"rows": rows, "summary": summary, "page": page, "pages": pages}
+    summary["evaluation"] = display_evaluation(total["evaluation"])
+    return {"rows": [_history_row(row) for row in view["rows"]], "summary": summary, "page": page,
+            "pages": pages, "count": view["count"], "overview": overview,
+            "latestReal": _history_row(latest) if latest else {}}

@@ -42,7 +42,7 @@ from .waiting import ResponseWait
 from .network import detect_network_prompt, NetworkRestart, NetworkUnavailable
 from .title import detect_resource_patch, detect_title, ResourcePatchUnavailable
 from .diagnostics import Diagnostics, IncidentSnapshot
-from .items import FRIEND_TARGET, FRIEND_AMOUNT, FRIEND_PRICE
+from .items import BOOKMARK_PRICE, MEDAL_PRICE, FRIEND_TARGET, FRIEND_AMOUNT, FRIEND_PRICE
 
 
 class BotStopped(BaseException):
@@ -56,6 +56,8 @@ class SkystoneShortage(BotStopped):
 
 
 SKYSTONE_SHORTAGE_MESSAGE = "天空石不足，已停止刷取。"
+RECOVERED_REFRESH_STABLE_SECONDS = 2.
+RECOVERED_REFRESH_MAX_FRAME_GAP = 1.5
 
 
 class ScanIncomplete(Exception):
@@ -178,6 +180,7 @@ class BookmarkBot:
         self.dev.stop_event = self._stop  # 注入设备层: 启动游戏等长等待也可被打断
         self._fast = None
         self._pending_refresh = None
+        self._recovered_refresh_retry_at = None
         self._pending_purchase = None
         self._watch_skystone_prompt = False
         self._fast_resume_pending = False
@@ -260,7 +263,7 @@ class BookmarkBot:
             raise PurchaseUnconfirmed("购买后服务器连接中断，当前购买结果待核实；停止本局，不重复付款")
         if not recovering:
             self._network_restarts += 1
-            raise NetworkRestart("服务器连接中断，转入游戏恢复流程")
+            raise NetworkRestart("服务器连接中断，转入游戏恢复流程", reconnect_clicked=True)
         return True
 
     def _resolve_network(self, wait=None):
@@ -345,6 +348,8 @@ class BookmarkBot:
             # 界面可能正在重启，保留待核实结果，先交给完整恢复流程。
             fast.observe_refresh()
             if fast.pending is not None:
+                if network_restart and reason.reconnect_clicked:
+                    fast.pending["reconnect_clicked"] = True
                 self._pending_refresh = fast
         self._fast = None
         self.timings.set_mode("ordinary")
@@ -368,24 +373,44 @@ class BookmarkBot:
         tracker = self._pending_refresh
         if tracker is None:
             return True
-        before = tracker.pending["before"] if tracker.pending is not None else None
+        before = tracker.pending["before"]
+        already_retried = self._recovered_refresh_retry_at == self.stats.refreshes
         # 完整导航恢复完成后单独核对一次，不让启动耗时吃掉有效观察窗口。
         wait = ResponseWait(self.log, self.cfg["result_timeout"] if timeout is None else timeout,
                             "中断前的刷新结果")
         last_value = None
+        unchanged_since = last_match_at = None
         capture_warning = False
-        while wait.waiting():
+        while True:
             self._check_stop()
-            if self.v.img is not None and not self._resolve_network(wait):
-                continue
-            if self.v.img is not None and self.shop_ready():
-                tracker.observe_refresh()
+            image = self.v.img
+            ready = image is not None and self._resolve_network(wait) and self.shop_ready()
+            if self.v.img is not image:
+                unchanged_since = last_match_at = None
+            balance = None
+            if ready:
+                balance = tracker.observe_refresh()
                 if tracker.pending is None:
                     self._pending_refresh = None
                     self.log("[refresh] 已确认中断前的刷新消耗 3 天空石，继续扫描本次商品")
                     return True
-                last_value = tracker.reader.read(self.v.img)
-            self._pause(.2)
+                if balance is not None:
+                    last_value = balance
+                    if balance != before:
+                        # 余额前后有冲突，继续观察是否扣了 3，但本次不再自动重试。
+                        tracker.pending["reconnect_clicked"] = False
+            observed_at = time.monotonic()
+            if (not already_retried and tracker.pending.get("paid")
+                    and tracker.pending.get("reconnect_clicked")
+                    and balance == before and tracker.recovered_stock_matches(self.v.img)):
+                if last_match_at is None or not 0 < observed_at - last_match_at <= RECOVERED_REFRESH_MAX_FRAME_GAP:
+                    unchanged_since = observed_at
+                last_match_at = observed_at
+            else:
+                unchanged_since = last_match_at = None
+            if not wait.waiting():
+                break
+            self._pause(.25)
             try:
                 self.snap()
             except Exception as error:
@@ -394,10 +419,20 @@ class BookmarkBot:
                 if not capture_warning:
                     self.log("[!] 恢复后截图暂不可用，继续核对刷新结果: %s" % error)
                     capture_warning = True
+
+        # 给原请求留完整的到账窗口；核对过程中没有发出任何刷新指令。
+        if last_match_at is not None and last_match_at - unchanged_since >= RECOVERED_REFRESH_STABLE_SECONDS:
+            self._check_stop()
+            tracker.pending = None
+            self._pending_refresh = None
+            self._recovered_refresh_retry_at = self.stats.refreshes
+            self.log("[refresh] 重连后天空石余额和商品均未变化，本次不计数，重扫商店后重试一次")
+            return True
+
         quantity = "未能读取" if last_value is None else str(last_value)
-        self.end_reason = "游戏恢复后仍无法确认上一次刷新结果（天空石 %s → %s），停止本局并保留已确认统计" % (before, quantity)
+        reason = "自动重试后仍无法确认刷新结果" if already_retried else "游戏恢复后仍无法确认上一次刷新结果"
+        self.end_reason = "%s（天空石 %s → %s），停止本局并保留已确认统计" % (reason, before, quantity)
         self.log("[!] " + self.end_reason)
-        self.log("[!] 请检查游戏中的天空石余额和提示，确认是否因天空石不足而无法刷新。")
         return False
 
     def request_stop(self):
@@ -1593,7 +1628,7 @@ class BookmarkBot:
         return True
 
     def _unit_price(self, name):
-        return {"mul_誓约书签": 184000, "mul_神秘奖牌": 280000, FRIEND_TARGET: FRIEND_PRICE}.get(name, 0)
+        return {"mul_誓约书签": BOOKMARK_PRICE, "mul_神秘奖牌": MEDAL_PRICE, FRIEND_TARGET: FRIEND_PRICE}.get(name, 0)
 
     @measured("stages", "refresh")
     def refresh(self):
@@ -1760,8 +1795,8 @@ class BookmarkBot:
         self.log("结算:")
         self.log("  刷取次数   : %d" % n)
         self.log("  天空石消耗 : %d" % s["spent_diamond"])
-        for label, key, exp, price in (("誓约书签", "mul_誓约书签", 4.0, 184000),
-                                       ("神秘奖牌", "mul_神秘奖牌", 1.0, 280000)):
+        for label, key, exp, price in (("誓约书签", "mul_誓约书签", 4.0, BOOKMARK_PRICE),
+                                       ("神秘奖牌", "mul_神秘奖牌", 1.0, MEDAL_PRICE)):
             c = self.stats.found.get(key, 0)
             if n > 0 and c > 0:
                 prob = "实测 %.2f%% (期望 %.0f%%), 每 %.2f 刷一个" % (c * 100.0 / n, exp, n / c)

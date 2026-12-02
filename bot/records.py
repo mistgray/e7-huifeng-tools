@@ -10,14 +10,18 @@ import threading
 import time
 import uuid
 from collections import deque
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import paths
-from .luck import luck, luck_single
+from .history import evaluate, friendship_points
+from .items import BOOKMARK_AMOUNT, BOOKMARK_PRICE, MEDAL_AMOUNT, MEDAL_PRICE
 
 APP_VERSION = "v3.15.1"
 LUCK_VERSION = "sample-adjusted-binomial-v1"
+_HISTORY_NORMAL = "status IN ('completed','stopped') AND error=''"
+_HISTORY_ENDED = "status IN ('completed','stopped','failed','interrupted')"
 
 
 def now():
@@ -54,7 +58,8 @@ class DataStore:
         self.lock = threading.RLock()
         self.last_error = ""
         self.connection = sqlite3.connect(str(self.root / "history.sqlite"), timeout=5,
-                                          check_same_thread=False)
+                                          check_same_thread=False, uri=True)
+        self._history_source = "runs"
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("PRAGMA journal_mode=WAL")
         self.connection.execute("PRAGMA foreign_keys=ON")
@@ -83,6 +88,27 @@ class DataStore:
             "application_%d_%s.log" % (os.getpid(), uuid.uuid4().hex[:8]))
         self.recent = deque(maxlen=40)
         self.reconcile()
+
+    def include_simulation_history(self, path):
+        """Expose local simulation records to history queries without copying rows."""
+        with self.lock:
+            self.connection.execute("ATTACH DATABASE ? AS demo", (Path(path).resolve().as_uri() + "?mode=ro",))
+            columns = {row[1] for row in self.connection.execute("PRAGMA demo.table_info(simulated_runs)")}
+            stats = "stats_json" if "stats_json" in columns else "'{}'"
+            self.connection.execute(f"""
+                CREATE TEMP VIEW history_with_simulation AS
+                SELECT id, started_at, ended_at, status, mode, source, target, app_version, luck_version,
+                       refreshes, bookmarks, medals, gold, diamonds, minutes, stats_json, evaluation_json, error, log_path
+                FROM main.runs
+                UNION ALL
+                SELECT 'demo-' || run_id, ended_at, ended_at, status, 'simulation', 'toolbox-demo', target, '', '',
+                       refreshes, bookmarks / {BOOKMARK_AMOUNT}, medals / {MEDAL_AMOUNT},
+                       (bookmarks / {BOOKMARK_AMOUNT}) * {BOOKMARK_PRICE} + (medals / {MEDAL_AMOUNT}) * {MEDAL_PRICE},
+                       skystones, 0,
+                       {stats}, NULL, '', ''
+                FROM demo.simulated_runs
+            """)
+            self._history_source = "history_with_simulation"
 
     def reconcile(self):
         with self.lock, self.connection:
@@ -158,43 +184,49 @@ class DataStore:
                 failed.append((str(file), str(error)))
         return moved, failed
 
+    @contextmanager
+    def history_snapshot(self):
+        with self.lock:
+            owns_transaction = not self.connection.in_transaction
+            if owns_transaction:
+                self.reconcile()
+                self.connection.execute("BEGIN")
+            try:
+                yield
+            finally:
+                if owns_transaction:
+                    self.connection.rollback()
+
     def history_page(self, days=0, include_abnormal=False, limit=50, offset=0, include_simulation=False):
-        """分页列表与累计读取同一快照；模拟开关同时决定累计范围。"""
-        from .history import evaluate, friendship_points
-        self.reconcile()
+        """分页列表与累计统计使用同一筛选条件和快照。"""
         date_filter = ""
         params = []
         if days:
             date_filter = " AND julianday(started_at)>=julianday(?)"
             params.append((datetime.now().astimezone() - timedelta(days=days)).isoformat())
-        normal = "status IN ('completed','stopped') AND error=''"
         base = ("mode IN ('real','simulation')" if include_simulation else "mode='real'") + date_filter
-        visible = "status IN ('completed','stopped','failed','interrupted')" if include_abnormal else normal
+        base += " AND " + (_HISTORY_ENDED if include_abnormal else _HISTORY_NORMAL)
         limit, offset = max(1, min(int(limit), 100)), max(0, int(offset))
-        with self.lock:
-            self.connection.execute("BEGIN")
-            try:
-                count = self.connection.execute("SELECT COUNT(*) FROM runs WHERE " + base +
-                                                " AND " + visible, params).fetchone()[0]
-                rows = self.connection.execute(
-                    "SELECT id,started_at,ended_at,status,error,refreshes,bookmarks,medals,gold,diamonds,minutes,"
-                    "evaluation_json,app_version,luck_version,source,log_path,mode FROM runs WHERE " + base +
-                    " AND " + visible + " ORDER BY julianday(started_at) DESC,id DESC LIMIT ? OFFSET ?",
-                    params + [limit, offset]).fetchall()
-                summary = dict(self.connection.execute(
-                    "SELECT COUNT(*) AS runs,COALESCE(SUM(refreshes),0) AS refreshes,"
-                    "COALESCE(SUM(bookmarks),0) AS bookmarks,COALESCE(SUM(medals),0) AS medals,"
-                    "COALESCE(SUM(gold),0) AS gold,COALESCE(SUM(diamonds),0) AS diamonds,"
-                    "COALESCE(SUM(minutes),0) AS minutes FROM runs WHERE " + base + " AND " + normal,
-                    params).fetchone())
-                summary["friendship"] = sum(friendship_points(dict(row)) for row in self.connection.execute(
-                    "SELECT stats_json FROM runs WHERE " + base + " AND " + normal, params))
-            finally:
-                self.connection.rollback()
+        with self.history_snapshot():
+            count = self.connection.execute(f"SELECT COUNT(*) FROM {self._history_source} WHERE " + base,
+                                            params).fetchone()[0]
+            rows = self.connection.execute(
+                "SELECT id,started_at,ended_at,status,error,refreshes,bookmarks,medals,gold,diamonds,minutes,"
+                f"evaluation_json,app_version,luck_version,source,log_path,mode FROM {self._history_source} WHERE " + base +
+                " ORDER BY julianday(started_at) DESC,id DESC LIMIT ? OFFSET ?",
+                params + [limit, offset]).fetchall()
+            summary = dict(self.connection.execute(
+                "SELECT COUNT(*) AS runs,COALESCE(SUM(refreshes),0) AS refreshes,"
+                "COALESCE(SUM(bookmarks),0) AS bookmarks,COALESCE(SUM(medals),0) AS medals,"
+                "COALESCE(SUM(gold),0) AS gold,COALESCE(SUM(diamonds),0) AS diamonds,"
+                f"COALESCE(SUM(minutes),0) AS minutes FROM {self._history_source} WHERE " + base,
+                params).fetchone())
+            summary["friendship"] = sum(friendship_points(dict(row)) for row in self.connection.execute(
+                f"SELECT stats_json FROM {self._history_source} WHERE " + base, params))
         summary["evaluation"] = evaluate(summary["refreshes"], summary["bookmarks"], summary["medals"])
         return {"rows": [dict(row) for row in rows], "count": count, "summary": summary}
 
-    def history_overview(self, days=0, include_simulation=False, recent=500):
+    def history_overview(self, days=0, include_simulation=False, recent=500, include_abnormal=False):
         """汇总、趋势及近期统计共用快照，不受左栏分页影响。"""
         from .history import summarize, recent_result
         recent = int(recent)
@@ -205,32 +237,38 @@ class DataStore:
         if days:
             base += " AND julianday(started_at)>=julianday(?)"
             params.append((datetime.now().astimezone() - timedelta(days=days)).isoformat())
-        base += " AND status IN ('completed','stopped') AND error=''"
-        with self.lock:
-            self.connection.execute("BEGIN")
-            try:
-                records = [dict(row) for row in self.connection.execute(
-                    "SELECT id,started_at,mode,refreshes,bookmarks,medals,gold,diamonds,minutes,evaluation_json,stats_json "
-                    "FROM runs WHERE " + base + " ORDER BY julianday(started_at) DESC,id DESC", params)]
-                summary, trend = summarize(records, recent, self._partial_history_counts)
-                latest = trend[-1]["recent_sample"] if trend else recent_result((), recent, self._partial_history_counts)
-            finally:
-                self.connection.rollback()
+        base += " AND " + (_HISTORY_ENDED if include_abnormal else _HISTORY_NORMAL)
+        with self.history_snapshot():
+            records = [dict(row) for row in self.connection.execute(
+                "SELECT id,started_at,mode,status,error,refreshes,bookmarks,medals,gold,diamonds,minutes,evaluation_json,stats_json "
+                f"FROM {self._history_source} WHERE " + base + " ORDER BY julianday(started_at) DESC,id DESC", params)]
+            summary, trend = summarize(records, recent, self._partial_history_counts)
+            latest = trend[-1]["recent_sample"] if trend else recent_result((), recent, self._partial_history_counts)
         return {"summary": summary, "trend": trend, "recent": latest}
+
+    def latest_real_run(self):
+        with self.lock:
+            row = self.connection.execute(
+                "SELECT * FROM runs WHERE mode='real' AND " + _HISTORY_ENDED
+                + " ORDER BY julianday(started_at) DESC,id DESC LIMIT 1").fetchone()
+        return dict(row) if row else None
 
     def _partial_history_counts(self, record, cutoff):
         """购买发生在刷新前：索引 0 对应第 1 刷，边界索引纳入近期。"""
         if record["mode"] == "simulation":
-            raw = self.connection.execute("SELECT stats_json FROM runs WHERE id=?", (record["id"],)).fetchone()[0]
             try:
-                hits = json.loads(raw)["simulation_hits"]
+                hits = json.loads(record["stats_json"])["simulation_hits"]
+                start = hits.get("start", 0)
+                if type(start) is not int or not 0 <= start <= cutoff:
+                    return None
                 positions = [hits["bookmarks"], hits["medals"]]
-                if any(not isinstance(items, list) or len(items) != record[key] or
-                       any(type(i) is not int or not 0 <= i < record["refreshes"] for i in items) or
+                if any(not isinstance(items, list) or len(items) > record[key] or
+                       (start == 0 and len(items) != record[key]) or
+                       any(type(i) is not int or not start <= i < record["refreshes"] for i in items) or
                        len(set(items)) != len(items) for items, key in zip(positions, ("bookmarks", "medals"))):
                     return None
                 return tuple(sum(i >= cutoff for i in items) for items in positions)
-            except (ValueError, KeyError, TypeError):
+            except (ValueError, KeyError, TypeError, AttributeError):
                 return None
         events = list(self.connection.execute(
             "SELECT item,refresh_index,cumulative_count FROM purchases WHERE run_id=?", (record["id"],)))
@@ -434,8 +472,7 @@ class RunSession:
                 n = stats["refreshes"]
                 bk = stats.get("found", {}).get("mul_誓约书签", 0)
                 md = stats.get("found", {}).get("mul_神秘奖牌", 0)
-                evaluation = {"total": luck(n, bk, md), "bookmarks": luck_single(n, bk, .04),
-                              "medals": luck_single(n, md, .01)}
+                evaluation = evaluate(n, bk, md)
             try:
                 with self.store.connection:
                     self.store.connection.execute(

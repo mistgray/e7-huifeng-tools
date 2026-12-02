@@ -1,5 +1,6 @@
 """历史展示口径：单局保留当时评价，近期曲线按各局结束时的最近 N 刷计算。"""
 import json
+import re
 
 from .luck import luck, luck_single, P_BK, P_MD
 from .items import FRIEND_TARGET, FRIEND_AMOUNT
@@ -37,6 +38,7 @@ def summarize(records, target=500, partial_counts=None):
             recent = recent_result((ordered[i] for i in range(index, -1, -1)),
                                    target, partial_counts)
             trend.append({"id": record["id"], "started_at": record["started_at"], "mode": record["mode"],
+                          "status": record.get("status", "completed"), "error": record.get("error", ""),
                           "refreshes": record["refreshes"], "single": single["total"],
                           "recent": recent["evaluation"]["total"], "recent_sample": recent})
     summary["evaluation"] = evaluate(summary["refreshes"], summary["bookmarks"], summary["medals"])
@@ -79,8 +81,11 @@ def record_evaluation(record):
     try:
         saved = json.loads(record.get("evaluation_json") or "null")
         if isinstance(saved, dict) and all(
-                isinstance(saved.get(key), dict) and
-                all(field in saved[key] for field in ("rated", "tier", "pct", "color"))
+                isinstance(saved.get(key), dict)
+                and type(saved[key].get("rated")) is bool
+                and isinstance(saved[key].get("tier"), str)
+                and type(saved[key].get("pct")) in (int, float) and 0 <= saved[key]["pct"] <= 100
+                and isinstance(saved[key].get("color"), str) and re.fullmatch(r"#[0-9a-fA-F]{6}", saved[key]["color"])
                 for key in ("total", "bookmarks", "medals")):
             return saved, True
     except (ValueError, TypeError):

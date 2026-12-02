@@ -36,14 +36,29 @@ Row {
                 name: button.modelData.glyph
                 color: button.modelData.key === "close" && button.hovered
                     ? controls.theme.danger : controls.theme.ink
+                scale: controls.theme.animations && button.down ? 0.94 : 1
+                Behavior on scale {
+                    enabled: controls.theme.animations
+                    NumberAnimation { duration: 85; easing.type: Easing.OutCubic }
+                }
             }
             background: Rectangle {
-                radius: 7
+                radius: 10
+                color: "transparent"
                 border.width: button.visualFocus ? 2 : 0
                 border.color: controls.theme.accent
-                color: button.modelData.key === "close" && button.hovered ? controls.theme.dangerWash
-                    : button.down ? controls.theme.wash
-                    : button.hovered ? controls.theme.raised : "transparent"
+                Rectangle {
+                    anchors.fill: parent
+                    anchors.margins: parent.border.width
+                    radius: parent.radius - parent.border.width
+                    color: button.down ? controls.theme.wash
+                        : button.modelData.key === "close" ? controls.theme.dangerWash : controls.theme.raised
+                    opacity: button.hovered || button.down ? 1 : 0
+                    Behavior on opacity {
+                        enabled: controls.theme.animations
+                        NumberAnimation { duration: 75; easing.type: Easing.OutCubic }
+                    }
+                }
             }
             onClicked: {
                 switch (modelData.key) {

@@ -173,6 +173,20 @@ def compare_rows(before, after, regions, threshold=.98, tolerance=1, inset=25):
     return all(results)
 
 
+def same_stock_rows(before, after, before_centers, after_centers):
+    """核对同一商品位的图标及名称，支持下滑前后的位置差。"""
+    for old_y, new_y in zip(before_centers, after_centers):
+        old_icon = before.crop((557, old_y - 75, 643, old_y - 3)).convert("L")
+        new_icon = after.crop((563, new_y - 69, 637, new_y - 9)).convert("L")
+        if ncc(np.asarray(old_icon), np.asarray(new_icon)) < .98:
+            return False
+        old_name = before.crop((688, old_y - 65, 972, old_y - 16)).convert("RGB")
+        new_name = after.crop((690, new_y - 63, 970, new_y - 18)).convert("RGB")
+        if ncc(_white_ink(np.asarray(old_name)), _white_ink(np.asarray(new_name))) < .97:
+            return False
+    return True
+
+
 class ViewportGate:
     def __init__(self, assets, upper=False):
         self.assets = assets

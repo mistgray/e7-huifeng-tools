@@ -22,7 +22,8 @@ ColumnLayout {
         ActionButton {
             objectName: "discoverDevicesButton"
             theme: picker.theme
-            text: picker.devices.checking ? "正在检测设备…" : "检测 MuMu 设备"
+            text: picker.devices.checking ? "正在检测设备…"
+                : picker.devices.directory ? "刷新实例列表" : "检测 MuMu 设备"
             enabled: !picker.devices.checking && !picker.toolbox.busy
             glyph: "monitor"
             onClicked: picker.toolbox.discoverDevices()
@@ -34,6 +35,13 @@ ColumnLayout {
             appearance: "link"
             onClicked: installationPicker.open()
         }
+    }
+    UiText {
+        theme: picker.theme
+        text: picker.devices.directory || "尚未设置安装目录"
+        color: theme.muted
+        elide: Text.ElideMiddle
+        Layout.fillWidth: true
     }
     UiText {
         objectName: "deviceDiscoveryError"
@@ -50,7 +58,7 @@ ColumnLayout {
         objectName: "mumuDeviceCombo"
         Layout.fillWidth: true
         visible: picker.devices.choices.length > 0
-        enabled: !picker.toolbox.busy
+        enabled: !picker.toolbox.busy && !picker.devices.checking
         model: picker.devices.choices
         textRole: "label"
         valueRole: "index"

@@ -75,6 +75,7 @@ def load_window(config_path):
         window.completionPresentationRequested.connect(lambda: present_window(window))
         if QGuiApplication.platformName() == "windows":
             attach_window_corners(window)
+        window.show()
     return engine, controller
 
 

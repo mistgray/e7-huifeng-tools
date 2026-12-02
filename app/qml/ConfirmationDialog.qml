@@ -7,7 +7,6 @@ Dialog {
     required property Theme theme
     required property var toolbox
     required property int preferredWidth
-    property bool animateEntrance: false
     property alias body: bodyLayout.data
     readonly property var owner: parent ? parent.Window.window : null
     property rect workArea
@@ -22,10 +21,13 @@ Dialog {
     padding: 20
     closePolicy: Popup.CloseOnEscape
 
-    enter: animateEntrance && theme.animations ? entrance : null
+    enter: theme.animations ? entrance : null
     property Transition entrance: Transition {
-        NumberAnimation { property: "opacity"; from: 0; to: 1; duration: 170; easing.type: Easing.OutCubic }
-        NumberAnimation { property: "scale"; from: 0.97; to: 1; duration: 190; easing.type: Easing.OutCubic }
+        NumberAnimation { property: "opacity"; from: 0.18; to: 1; duration: 245; easing.type: Easing.OutCubic }
+        NumberAnimation {
+            property: "scale"; from: 0.91; to: 1; duration: 340
+            easing.type: Easing.OutBack; easing.overshoot: 0.9
+        }
     }
 
     function keepOnScreen() {

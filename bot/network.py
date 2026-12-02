@@ -11,7 +11,11 @@ from .paths import templates_dir
 
 
 class NetworkRestart(Exception):
-    """明确断线后须恢复游戏页面，并保留原操作结果。"""
+    """须恢复游戏页面，并保留原操作结果。"""
+
+    def __init__(self, message, *, reconnect_clicked=False):
+        super().__init__(message)
+        self.reconnect_clicked = reconnect_clicked
 
 
 class NetworkUnavailable(Exception):

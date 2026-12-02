@@ -3,9 +3,9 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from PySide6.QtCore import QCoreApplication
+from PySide6.QtCore import QCoreApplication, QUrl
 
 from app.controller import DEMO_STEPS, MAX_REFRESH_COUNT, DemoController
 
@@ -27,8 +27,11 @@ class DemoControllerTests(unittest.TestCase):
 
     def test_stop_freezes_progress_and_adds_one_history_record(self):
         controller = self.controller
-        self.assertEqual(len(controller.history), 2)
-        self.assertTrue(controller.latestRecord["sample"])
+        self.assertEqual(controller.history, [])
+        self.assertEqual(controller.latestRecord, {})
+        self.assertFalse(controller.historyInfo["includeSimulations"])
+        self.assertTrue(controller.historyInfo["includeAbnormal"])
+        controller.setHistoryIncludeSimulations(True)
         self.assertTrue(controller.start(100))
         for _ in range(7):
             controller._tick()
@@ -46,10 +49,11 @@ class DemoControllerTests(unittest.TestCase):
         controller._finish_stopping()
         self.assertEqual(controller.phase, "finished")
         self.assertEqual(len(controller.history), 1)
-        self.assertEqual(controller.latestRecord["status"], "已停止")
-        self.assertEqual(controller.latestRecord["refreshes"], confirmed)
-        self.assertEqual(controller.latestRecord["skystones"], confirmed * 3)
+        self.assertEqual(controller.latestResult["status"], "已停止")
+        self.assertEqual(controller.latestResult["refreshes"], confirmed)
+        self.assertEqual(controller.latestResult["skystones"], confirmed * 3)
         restarted = DemoController(self.path)
+        restarted.setHistoryIncludeSimulations(True)
         self.assertEqual(restarted.history, controller.history)
         self.assertEqual(restarted.historyInfo["summary"]["runs"], 1)
         self.assertEqual(restarted.historyInfo["summary"]["refreshes"], confirmed)
@@ -61,12 +65,14 @@ class DemoControllerTests(unittest.TestCase):
         self.assertFalse(controller.start(100))
         for _ in range(DEMO_STEPS + 2):
             controller._tick()
-        self.assertEqual(controller.latestRecord["status"], "已完成")
-        self.assertEqual(controller.latestRecord["refreshes"], 50)
-        self.assertEqual(controller.latestRecord["skystones"], 150)
+        self.assertEqual(controller.latestResult["status"], "已完成")
+        self.assertEqual(controller.latestResult["refreshes"], 50)
+        self.assertEqual(controller.latestResult["skystones"], 150)
+        self.assertFalse(controller.historyInfo["includeSimulations"])
+        self.assertEqual(controller.latestRecord, {})
         self.assertTrue(controller.start(30))
         self.assertEqual(controller.run["refreshes"], 0)
-        self.assertEqual(controller.latestRecord["refreshes"], 50)
+        self.assertEqual(controller.latestResult["refreshes"], 50)
 
     def test_resume_is_hidden_during_bookmark_runs_and_cleared_for_new_equipment_scan(self):
         controller = self.controller
@@ -106,23 +112,30 @@ class DemoControllerTests(unittest.TestCase):
         for refreshes in range(1, 4):
             controller._tick()
             self.assertEqual(controller.run["refreshes"], refreshes)
-        self.assertEqual(controller.latestRecord["status"], "已完成")
-        self.assertEqual(controller.latestRecord["skystones"], 9)
+        self.assertEqual(controller.latestResult["status"], "已完成")
+        self.assertEqual(controller.latestResult["skystones"], 9)
+
+    def test_bookmark_estimate_uses_purchase_counts_and_prices(self):
+        self.assertEqual(self.controller.bookmarkEstimate(0), {})
+        self.assertEqual(self.controller.bookmarkEstimate(30),
+                         {"skystones": 90, "gold": 304800, "bookmarks": 1.2, "medals": 0.3})
+        self.assertEqual(self.controller.bookmarkEstimate(100)["gold"], 1016000)
 
     def test_theme_restores_and_preserves_other_settings(self):
-        self.assertEqual(self.controller.theme, "dark")
+        self.assertEqual(self.controller.theme, "light")
         self.path.write_text('{"existing": true}', encoding="utf-8")
         original = DemoController(self.path)
-        original.setTheme("light")
+        original.setTheme("dark")
         self.assertEqual(original.settingsError, "")
         self.assertEqual(
             json.loads(self.path.read_text(encoding="utf-8")),
-            {"existing": True, "theme": "light"},
+            {"existing": True, "theme": "dark"},
         )
-        self.assertEqual(DemoController(self.path).theme, "light")
+        self.assertEqual(DemoController(self.path).theme, "dark")
 
     def test_failed_history_write_leaves_result_available_until_retry(self):
         controller = self.controller
+        controller.setHistoryIncludeSimulations(True)
         self.assertTrue(controller.start(30))
         with patch.object(
             controller._store, "load_page", side_effect=sqlite3.OperationalError("read only")
@@ -132,13 +145,55 @@ class DemoControllerTests(unittest.TestCase):
         self.assertEqual(controller.latestResult["refreshes"], 30)
         self.assertTrue(controller.historyInfo["pending"])
         self.assertTrue(controller.historyInfo["error"])
-        self.assertTrue(DemoController(self.path).latestRecord["sample"])
+        restarted = DemoController(self.path)
+        restarted.setHistoryIncludeSimulations(True)
+        self.assertEqual(restarted.history, [])
 
         controller.showHistoryPage(0)
         controller.showHistoryPage(0)
         self.assertEqual(controller.historyInfo["error"], "")
         self.assertFalse(controller.historyInfo["pending"])
-        self.assertEqual(DemoController(self.path).historyInfo["summary"]["runs"], 1)
+        restarted.showHistoryPage(0)
+        self.assertEqual(restarted.historyInfo["summary"]["runs"], 1)
+
+    def test_saved_legacy_mumu_default_is_available_without_rechecking(self):
+        directory = str(self.path.parent)
+        self.path.write_text(json.dumps({"mumu_dir": directory, "mumu_index": 3}), encoding="utf-8")
+        with patch("app.controller.DeviceQuery") as query, patch("app.controller.BookmarkWorker") as worker_type:
+            restarted = DemoController(self.path)
+            self.assertEqual(restarted.deviceInfo["selectedLabel"], "实例 3")
+            self.assertTrue(restarted.startBookmarks(30, True))
+            query.assert_not_called()
+            request = worker_type.call_args.args[0]
+            self.assertEqual((request.directory, request.index), (directory, 3))
+
+    def test_devices_and_fribbels_are_saved_without_starting_a_task(self):
+        devices = [{"index": 0, "label": "实例甲"}, {"index": 2, "label": "实例乙"}]
+        directory = str(self.path.parent)
+        executable = self.path.with_name("FribbelsE7Optimizer.exe")
+        executable.touch()
+        with patch("app.controller.DeviceQuery") as query_type:
+            self.controller.discoverDevices()
+            query_type.return_value.result = {"directory": directory, "choices": devices}
+            self.controller._devices_ready()
+        self.controller.selectDevice(2)
+        self.controller.chooseFribbels(QUrl.fromLocalFile(str(executable)))
+        restarted = DemoController(self.path)
+        self.assertEqual(restarted.deviceInfo["selected"], 2)
+        self.assertEqual(restarted.deviceInfo["choices"], devices)
+        self.assertEqual(Path(restarted.gearSettings["executable"]), executable)
+
+    def test_device_refresh_failure_keeps_default_and_removed_instance_is_unset(self):
+        directory = str(self.path.parent)
+        self.path.write_text(json.dumps({"mumu_dir": directory, "mumu_index": 1}), encoding="utf-8")
+        restarted = DemoController(self.path)
+        restarted._device_query = Mock(result={"error": "读取失败"})
+        restarted._devices_ready()
+        self.assertEqual(restarted.deviceInfo["selected"], 1)
+        restarted._device_query = Mock(result={"directory": directory, "choices": [{"index": 2, "label": "实例 2"}]})
+        restarted._devices_ready()
+        self.assertEqual(restarted.deviceInfo["selected"], -1)
+        self.assertEqual(DemoController(self.path).deviceInfo["selected"], -1)
 
 
 if __name__ == "__main__":

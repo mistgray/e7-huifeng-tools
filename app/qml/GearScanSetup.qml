@@ -1,27 +1,21 @@
 import QtQuick
 import QtQuick.Controls
-import QtQuick.Dialogs
 import QtQuick.Layouts
 
 Rectangle {
     id: panel
     required property Theme theme
     required property var toolbox
+    signal settingsRequested
     readonly property var settings: toolbox.gearSettings
     readonly property var result: toolbox.gearScan
-    readonly property bool ready: !toolbox.busy && !toolbox.deviceInfo.checking
-                                  && settings.executable.length > 0 && toolbox.deviceInfo.selected >= 0
+    readonly property var devices: toolbox.deviceInfo
+    readonly property bool ready: !toolbox.busy && !devices.checking
+                                  && settings.executable.length > 0 && devices.selected >= 0
     implicitHeight: content.implicitHeight + 36
     color: theme.surface
     border.color: theme.line
     radius: 14
-
-    FileDialog {
-        id: chooseProgram
-        title: "选择 FribbelsE7Optimizer.exe"
-        nameFilters: ["Fribbels 程序 (*.exe)"]
-        onAccepted: panel.toolbox.chooseFribbels(chooseProgram.selectedFile)
-    }
 
     ColumnLayout {
         id: content
@@ -43,28 +37,24 @@ Rectangle {
             wrapMode: Text.Wrap
             Layout.fillWidth: true
         }
-        MumuPicker {
-            theme: panel.theme
-            toolbox: panel.toolbox
-            Layout.fillWidth: true
-        }
         RowLayout {
             Layout.fillWidth: true
             spacing: 8
-            ActionButton {
-                theme: panel.theme
-                objectName: "chooseFribbelsButton"
-                text: "选择 Fribbels 程序"
-                enabled: !panel.toolbox.busy
-                onClicked: chooseProgram.open()
-            }
             UiText {
                 theme: panel.theme
-                text: panel.settings.executable || "尚未选择程序"
+                text: (panel.devices.selectedLabel || "未选择 MuMu 实例") + " · "
+                      + (panel.settings.executable ? "Fribbels 已配置" : "未设置 Fribbels")
                 color: theme.muted
-                font.pixelSize: 12
-                elide: Text.ElideMiddle
+                wrapMode: Text.Wrap
                 Layout.fillWidth: true
+            }
+            ActionButton {
+                objectName: "gearSettingsButton"
+                theme: panel.theme
+                text: "设备设置"
+                appearance: "link"
+                endGlyph: "arrow"
+                onClicked: panel.settingsRequested()
             }
         }
         UiText {

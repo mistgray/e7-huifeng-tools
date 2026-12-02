@@ -3,7 +3,7 @@ import time
 
 import numpy as np
 
-from .fast_vision import (load_assets, SkyReader, TopGate, ViewportGate, ncc,
+from .fast_vision import (load_assets, SkyReader, TopGate, ViewportGate, ncc, same_stock_rows,
                           TOP_REGIONS, BOTTOM_REGIONS, TOP_CENTERS, BOTTOM_CENTERS,
                           BOTTOM_SWIPE)
 from .timing import measured, stage
@@ -35,6 +35,7 @@ class FastShop:
         self._pending_wait = None
         self.old_top = None
         self.old_bottom = None
+        self._stock_top_after_scan = None
         self.purchased = set()
         self.top_extra = False
         self.purchase_context = None
@@ -57,12 +58,21 @@ class FastShop:
         raise FastFlowError("持续未能确认商店画面与天空石数量")
 
     def observe_refresh(self):
-        """只使用有效的新帧；收尾时提交已确认的天空石消耗。"""
+        """读取待核对刷新余额，确认扣款时提交一次统计。"""
         pending = self.pending
         if pending is None or not pending["paid"] or self.bot.v.img is None:
-            return
-        if self.reader.read(self.bot.v.img) == pending["before"] - 3:
-            self._record_refresh(pending["before"] - 3, True)
+            return None
+        balance = self.reader.read(self.bot.v.img)
+        if balance == pending["before"] - 3:
+            self._record_refresh(balance, True)
+        return balance
+
+    def recovered_stock_matches(self, image):
+        """恢复归顶后核对刷新前第一至第四件商品。"""
+        return (self._stock_top_after_scan is not None and self.old_bottom is not None
+                and image.size == (1280, 720) and all(self.upper_gate.features(image))
+                and same_stock_rows(self._stock_top_after_scan, image, TOP_CENTERS[:2], TOP_CENTERS[:2])
+                and same_stock_rows(self.old_bottom, image, BOTTOM_CENTERS[:2], TOP_CENTERS[2:]))
 
     def _record_refresh(self, balance, paid):
         if self.pending is None:
@@ -162,6 +172,7 @@ class FastShop:
             if self.top_extra:
                 for slot in (3, 4):
                     self.buy_slot(slot, upper=True)
+            self._stock_top_after_scan = self.bot.v.img if self.bot.shop_ready() else None
         self.scroll_bottom()
         self.confirm_pending()
         with stage("scan_lower"):
