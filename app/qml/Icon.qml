@@ -25,6 +25,8 @@ Item {
         play: "M7 4 L20 12 L7 20 Z",
         stop: "M6 6 H18 V18 H6 Z",
         file: "M6 3 H14 L19 8 V21 H6 Z M14 3 V8 H19 M9 12 H16 M9 16 H16",
+        console: "M4 5 H20 V19 H4 Z M7 9 L10 12 L7 15 M12 15 H17",
+        folder: "M3 7 V19 H21 V8 H12 L10 5 H3 Z",
         check: "M5 12 L10 17 L19 7",
         minus: "M5 12 H19",
         maximize: "M5 5 H19 V19 H5 Z",

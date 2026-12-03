@@ -29,10 +29,17 @@ class GearScanWorkerTests(unittest.TestCase):
 
     def test_success_keeps_a_new_export_and_log_together(self):
         stages = []
+        live_logs = []
         self.worker.updated.connect(stages.append)
+        self.worker.logLine.connect(lambda source, line: live_logs.append((source, line)))
 
-        def fake_scan(config, executable, stop, log, *, progress, output_directory):
+        def fake_scan(config, executable, stop, log, *, progress, fribbels_ready, output_directory):
             self.assertEqual(config["mumu_index"], 7)
+            progress(GearScanStage.STARTING_SCAN)
+            fribbels_ready(Mock(window="123456", window_pid=42))
+            log("[device] 启动 MuMu 实例 7 ...")
+            log("[device] 正在等待 MuMu ADB 就绪（实例 7）")
+            log("正在启动 Fribbels 扫描")
             progress(GearScanStage.SAVING)
             log("正在测试保存")
             destination = output_directory / "gear.txt"
@@ -44,17 +51,22 @@ class GearScanWorkerTests(unittest.TestCase):
         result = self.worker.result
         self.assertEqual(result["outcome"], "saved")
         export, log = Path(result["path"]), Path(result["logPath"])
+        self.assertIn(("装备获取", "正在测试保存"), live_logs)
         self.assertEqual(export.parent, log.parent)
         self.assertEqual(export.parent.parent, self.data / "equipment")
         self.assertIn("正在测试保存", log.read_text(encoding="utf-8"))
+        self.assertIn({"fribbelsWindow": "123456", "fribbelsPid": 42}, stages)
+        self.assertIn({"status": "正在启动 MuMu"}, stages)
+        self.assertIn({"status": "正在等待 MuMu ADB 就绪"}, stages)
+        self.assertIn({"status": "正在启动装备扫描"}, stages)
         self.assertEqual(stages[-1]["step"], 5)
         lock = acquire_device_task_lock(self.data / "bookmarks")
         lock.unlock()
 
     def test_resume_uses_same_task_directory_without_rescanning(self):
-        scanner = Mock()
+        scanner = Mock(window="123456", window_pid=42)
 
-        def pause(config, executable, stop, log, *, progress, output_directory):
+        def pause(config, executable, stop, log, *, progress, fribbels_ready, output_directory):
             progress(GearScanStage.SAVING)
             raise GearExportPending(PendingGearExport(scanner, output_directory), "等待结果超时")
 
@@ -71,11 +83,14 @@ class GearScanWorkerTests(unittest.TestCase):
 
             scanner.export.side_effect = produce
             resumed = GearScanWorker({}, "", self.data, pending_export=pending)
+            resumed_updates = []
+            resumed.updated.connect(resumed_updates.append)
             resumed.run()
             scan.assert_called_once()
 
         self.assertEqual(resumed.result["outcome"], "saved")
         self.assertEqual(resumed.result["logPath"], self.worker.result["logPath"])
+        self.assertIn({"fribbelsWindow": "123456", "fribbelsPid": 42}, resumed_updates)
         self.assertIsNone(resumed.pending_export)
 
     def test_resume_drops_unavailable_results(self):
@@ -86,3 +101,18 @@ class GearScanWorkerTests(unittest.TestCase):
         self.assertIsNone(worker.pending_export)
         self.assertEqual(worker.result["status"], "无法继续导出")
         self.assertEqual(worker.result["outcome"], "failed")
+
+    def test_interrupted_export_ends_task_and_retains_resume_option(self):
+        pending = PendingGearExport(Mock(), self.data)
+
+        def interrupted(_config, _executable, stop, _log, **_options):
+            stop.set()
+            raise GearExportPending(pending, "已取消装备扫描。")
+
+        with patch("app.gear_acquisition.scan_equipment", side_effect=interrupted):
+            self.worker.run()
+        self.assertIs(self.worker.pending_export, pending)
+        self.assertEqual(self.worker.result["status"], "装备导出已中止")
+        self.assertEqual(self.worker.result["outcome"], "pending")
+        lock = acquire_device_task_lock(self.data / "bookmarks")
+        lock.unlock()

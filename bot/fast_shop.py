@@ -5,13 +5,14 @@ import numpy as np
 
 from .fast_vision import (load_assets, SkyReader, TopGate, ViewportGate, ncc, same_stock_rows,
                           TOP_REGIONS, BOTTOM_REGIONS, TOP_CENTERS, BOTTOM_CENTERS,
-                          BOTTOM_SWIPE)
+                          BOTTOM_SWIPE, SKY_ICON_SEARCH)
 from .timing import measured, stage
 from .waiting import ResponseWait
 from .network import NetworkRestart
 
 BUY_POPUP = "cmp_国服神秘商店购买1"
 REFRESH_POPUP = "cmp_国服神秘商店购买确认"
+STARTUP_WALLET_RETRY_SECONDS = 4.
 
 
 class FastFlowError(Exception):
@@ -41,21 +42,60 @@ class FastShop:
         self.purchase_context = None
         self.expected_targets = {}
         self._capture_source = None
+        self._keep_adb_capture = False
 
     def activate(self, reconnect=False):
         if reconnect:
             self.bot.dev.start_fast_capture(retry=True)
         else:
             self.bot.dev.start_fast_capture()
+        self.bot.log("[fast] 正在核对天空石余额")
         wait = ResponseWait(self.bot.log, self.bot.cfg["result_timeout"], "商店画面与天空石数量")
+        unreadable_since = None
+        rejection_context = None
+        last_rejection = None
         while wait.waiting():
             image = self.snap(wait=wait)
-            if self.bot.shop_ready():
-                self.balance = self.reader.read(image)
-                if self.balance is not None:
-                    return True
+            if not self.bot.shop_ready():
+                unreadable_since = None
+                self.bot._pause(.1)
+                continue
+            self.balance = self.reader.read(image)
+            if self.balance is not None:
+                if self._keep_adb_capture:
+                    self.bot.log("[fast] 已用 ADB 核对天空石余额，继续快速刷取")
+                return True
+            source = self.bot._frame_source
+            context = (source, self.bot._network_elapsed)
+            last_rejection = (image, source[0], self.reader.last_rejection)
+            now = time.monotonic()
+            if unreadable_since is None or context != rejection_context:
+                unreadable_since, rejection_context = now, context
+            elif now - unreadable_since >= STARTUP_WALLET_RETRY_SECONDS:
+                if source[0] != "native":
+                    break
+                self._save_startup_wallet_sample(*last_rejection)
+                self.bot.log("[fast] 原生截图读不清天空石余额，正在用 ADB 截图复核")
+                self.bot.dev.close()
+                # 刷取核对和刷新记账都使用刚验证的来源，避免扫描时切回拒读的原生画面。
+                self._keep_adb_capture = True
+                unreadable_since = None
+                last_rejection = None
             self.bot._pause(.1)
-        raise FastFlowError("持续未能确认商店画面与天空石数量")
+        if last_rejection is not None:
+            self._save_startup_wallet_sample(*last_rejection)
+            raise FastFlowError("无法可靠识别天空石余额（%s）" % last_rejection[2])
+        raise FastFlowError("持续未能确认商店画面")
+
+    def _save_startup_wallet_sample(self, image, source, detail):
+        label = "原生截图" if source == "native" else "ADB 截图"
+        self.bot.log("[wallet] %s未能通过快刷余额校验：%s" % (label, detail))
+        try:
+            path = self.bot._save_dir / ("startup-wallet-" + source + ".png")
+            image.crop(SKY_ICON_SEARCH).save(path)
+            self.bot.log("[wallet] 已保存天空石区域：%s" % path.name)
+        except OSError as error:
+            self.bot.log("[wallet] 无法写入天空石诊断截图：%s" % error.__class__.__name__)
 
     def observe_refresh(self):
         """读取待核对刷新余额，确认扣款时提交一次统计。"""
@@ -157,7 +197,7 @@ class FastShop:
     def scan_stock(self):
         with stage("scan_upper"):
             # 只在完整扫描开始、无待确认交易时重试接口，不打断购买或刷新核对。
-            if (not self.bot.dev.fast_capture_active and self.pending is None
+            if (not self._keep_adb_capture and not self.bot.dev.fast_capture_active and self.pending is None
                     and self.bot._pending_purchase is None and self.bot.shop_ready()):
                 self.bot.dev.start_fast_capture(retry=True)
             self.bot._scroll_offset = 0

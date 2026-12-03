@@ -6,6 +6,9 @@ import re
 import subprocess
 from itertools import chain
 from pathlib import Path
+from time import monotonic
+
+from .process import ProcessCancelled, run_captured
 
 
 class MuMuError(RuntimeError):
@@ -127,11 +130,13 @@ def installation_files(directory):
     return manager, adb
 
 
-def run_manager(manager, args, timeout, log):
+def run_manager(manager, args, timeout, log, *, stop_event=None):
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     try:
-        result = subprocess.run([str(manager), *args], cwd=str(manager.parent), timeout=timeout,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=flags)
+        result = run_captured([str(manager), *args], cwd=str(manager.parent), timeout=timeout,
+                              stderr=subprocess.STDOUT, creationflags=flags, stop_event=stop_event)
+    except ProcessCancelled:
+        return ""
     except subprocess.TimeoutExpired:
         log("[device] MuMu 管理命令等待超时")
         return ""
@@ -142,11 +147,21 @@ def run_manager(manager, args, timeout, log):
 
 
 def read_instances(read_command):
-    try:
-        output = read_command(["info", "-v", "all"], timeout=8)
-        listing, _ = json.JSONDecoder().raw_decode(output[output.index("{"):])
-    except (OSError, ValueError) as error:
-        raise MuMuError("无法读取 MuMu 设备列表，请确认模拟器可以正常打开。", "读取 MuMu 失败") from error
+    deadline = monotonic() + 8
+    listing = last_error = None
+    for _ in range(2):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        try:
+            output = read_command(["info", "-v", "all"], timeout=remaining)
+            listing, _ = json.JSONDecoder().raw_decode(output[output.index("{"):])
+        except (OSError, ValueError) as error:
+            last_error = error
+        else:
+            break
+    if listing is None:
+        raise MuMuError("无法读取 MuMu 设备列表，请确认模拟器可以正常打开。", "读取 MuMu 失败") from last_error
     if listing.get("error_code") not in (None, 0, "0"):
         raise MuMuError("MuMu 管理程序无法列出设备，错误码 %s。" % listing["error_code"], "读取 MuMu 失败")
     devices = []

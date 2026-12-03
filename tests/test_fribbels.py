@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
@@ -11,6 +12,7 @@ from bot.bot import BotStopped
 from bot.fribbels import FribbelsScanner, GearExportPending, GearExportUnavailable, scan_equipment
 from bot.gear_scan import GearScanError
 from bot.mumu import MuMuError
+from bot.process import ProcessCancelled
 
 
 class FribbelsScannerTests(unittest.TestCase):
@@ -51,6 +53,142 @@ exit 2
         with (patch('bot.fribbels.resource_root', return_value=self.root),
               self.assertRaisesRegex(GearExportUnavailable, '窗口已关闭')):
             scanner.export(self.root / 'gear.txt', resume=True)
+
+    @unittest.skipUnless(os.name == 'nt' and shutil.which('powershell.exe'), 'Windows PowerShell is required')
+    def test_optional_equipment_filter_preserves_scan_start_confirmation(self):
+        folder = self.root / 'bot'
+        folder.mkdir()
+        (folder / 'fribbels_uia.ps1').write_text(r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$text = [IO.File]::ReadAllText($env:E7_FILTER_TEST_SOURCE, [Text.Encoding]::UTF8)
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$null, [ref]$null)
+$definition = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Prefer-AllEquipment'
+}, $true)
+. ([scriptblock]::Create($definition.Extent.Text))
+$mode = $env:E7_FILTER_TEST_MODE
+$script:clicks = 0
+$window = 100
+$option = [pscustomobject]@{ IsChecked = ($mode -eq 'selected') }
+$option | Add-Member ScriptMethod VisibleRadioSelection { return $null }
+$option | Add-Member ScriptMethod TryInvoke {
+    $script:clicks += 1
+    if ($mode -eq 'selectable') { $this.IsChecked = $true }
+    return $true
+}
+function Find-ImportControl($role, $names) {
+    if ($mode -eq 'missing') { return }
+    if ($mode -eq 'com-error') { throw [Runtime.InteropServices.COMException]::new('test') }
+    $option
+}
+Prefer-AllEquipment
+$expectedClicks = if ($mode -in @('selectable', 'unconfirmed')) { 1 } else { 0 }
+if ($clicks -ne $expectedClicks) { throw 'The optional filter was clicked an unexpected number of times' }
+[IO.File]::WriteAllText($env:E7_FRIBBELS_RESULT, '639000000000000000')
+[Console]::Out.WriteLine('accessible-text')
+""", encoding='utf-8')
+        source = Path(__file__).resolve().parents[1] / 'bot' / 'fribbels_uia.ps1'
+        with (patch('bot.fribbels.resource_root', return_value=self.root),
+              patch.dict(os.environ, E7_FILTER_TEST_SOURCE=str(source))):
+            for mode in ('missing', 'com-error', 'selected', 'selectable', 'unconfirmed'):
+                with self.subTest(mode=mode), patch.dict(os.environ, E7_FILTER_TEST_MODE=mode):
+                    messages = []
+                    scanner = FribbelsScanner(self.exe, Event(), messages.append)
+                    self.assertEqual(scanner.start(), 'accessible-text')
+                    self.assertTrue(scanner.start_confirmed)
+                    self.assertTrue(scanner.scanning)
+                    self.assertEqual(bool(messages), mode in ('missing', 'com-error', 'unconfirmed'))
+                    if messages:
+                        self.assertIn('按当前装备筛选继续', messages[0])
+
+    @unittest.skipUnless(os.name == 'nt' and shutil.which('powershell.exe'), 'Windows PowerShell is required')
+    def test_preflight_reopens_a_fresh_instance_and_protects_existing_scan_results(self):
+        folder = self.root / 'bot'
+        folder.mkdir()
+        (folder / 'fribbels_uia.ps1').write_text(r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$text = [IO.File]::ReadAllText($env:E7_RESTART_TEST_SOURCE, [Text.Encoding]::UTF8)
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$null, [ref]$null)
+foreach ($name in 'Find-ConfiguredFribbelsProcesses', 'Open-FribbelsForScan', 'Require-Idle') {
+    $function = $ast.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+    }, $true)
+    . ([scriptblock]::Create($function.Extent.Text))
+}
+
+class TestAutomation {
+    static [object] FromHandle([IntPtr]$handle) { return @{ Current = @{ ProcessId = 7 } } }
+}
+$mode = $env:E7_RESTART_TEST_MODE
+$uia = [TestAutomation]
+$exe = $env:E7_FRIBBELS_EXE
+$gearResult = '^\{"items"'
+$started = 'Started scanning'
+$reading = 'Reading items'
+$scanEnded = 'Exported data to'
+$script:running = $mode -ne 'cold'
+$script:launched = $false
+$old = [pscustomobject]@{ Path = $exe; MainWindowHandle = [IntPtr]100; HasExited = $false }
+$old | Add-Member ScriptMethod CloseMainWindow {
+    [Console]::Out.WriteLine('close')
+    if ($mode -ne 'stubborn') { $script:running = $false }
+    return $true
+}
+function Get-Process($Name, $Id) {
+    if ($script:running) { $old }
+    if ($Name) { [pscustomobject]@{ Path = 'C:\unrelated\FribbelsE7Optimizer.exe' } }
+}
+function Find-SaveDialog {}
+function Find-ScanResultDialog([switch]$visible) {}
+function Read-Status([switch]$waiting) {
+    if ($mode -eq 'unsaved') { '{"items":[]}' }
+}
+function Find-ScannerProcesses([switch]$refresh) {}
+function Find-Window { if ($script:launched) { 200 } elseif ($script:running) { 100 } }
+function Wait-Value($read, $seconds, $message) {
+    $value = & $read
+    if ($value) { return $value }
+    throw $message
+}
+function Start-Process($FilePath, $ArgumentList, $WorkingDirectory, $WindowStyle) {
+    if ($script:running) { throw 'old process still running' }
+    if ($FilePath -ne $exe -or
+            '--force-renderer-accessibility=complete' -notin $ArgumentList -or
+            '--disable-features=CalculateNativeWinOcclusion' -notin $ArgumentList) { throw 'invalid launch' }
+    [Console]::Out.WriteLine('start')
+    $script:launched = $true
+}
+try {
+    $result = Open-FribbelsForScan (Find-Window)
+    [Console]::Out.WriteLine("$($result.Window)|$($result.Source)")
+} catch {
+    [Console]::Out.WriteLine($_.Exception.Message)
+    exit 1
+}
+""", encoding='utf-8')
+        source = Path(__file__).resolve().parents[1] / 'bot' / 'fribbels_uia.ps1'
+        scanner = FribbelsScanner(self.exe, Event())
+        with (patch('bot.fribbels.resource_root', return_value=self.root),
+              patch.dict(os.environ, E7_RESTART_TEST_SOURCE=str(source))):
+            for mode, message in (
+                ('cold', 'start\n200|opened'),
+                ('restart', 'close\nstart\n200|restarted'),
+                ('unsaved', '尚未导出的扫描结果'),
+                ('stubborn', '在 12 秒内未退出'),
+            ):
+                with self.subTest(mode=mode), patch.dict(os.environ, E7_RESTART_TEST_MODE=mode):
+                    if mode in ('cold', 'restart'):
+                        self.assertEqual(scanner._command('prepare'), message)
+                    else:
+                        with self.assertRaisesRegex(GearScanError, message) as failed:
+                            scanner._command('prepare')
+                        self.assertNotIn('start', str(failed.exception))
+                        if mode == 'unsaved':
+                            self.assertNotIn('close', str(failed.exception))
 
     @unittest.skipUnless(os.name == 'nt' and shutil.which('powershell.exe'), 'Windows PowerShell is required')
     def test_visual_radio_detects_selected_dot_at_shifted_bounds(self):
@@ -96,6 +234,72 @@ try {
                 scanner.start()
             scanner.cancel()
         self.assertEqual([call.args[0] for call in command.call_args_list], ['start'])
+
+    def test_cancel_interrupts_a_helper_wait_without_blocking_cleanup(self):
+        stop = Event()
+        scanner = FribbelsScanner(self.exe, stop)
+        with patch('bot.fribbels.run_captured', side_effect=[
+            ProcessCancelled, subprocess.CompletedProcess([], 0, b'stopped'),
+        ]) as run:
+            with self.assertRaisesRegex(GearScanError, '已取消'):
+                scanner._command('prepare')
+            stop.set()
+            self.assertEqual(scanner._command('cancel', cleanup=True), 'stopped')
+        self.assertIs(run.call_args_list[0].kwargs['stop_event'], stop)
+        self.assertIsNone(run.call_args_list[1].kwargs['stop_event'])
+
+    def test_helper_timeout_keeps_the_action_specific_error(self):
+        scanner = FribbelsScanner(self.exe, Event())
+        with patch('bot.fribbels.run_captured', side_effect=subprocess.TimeoutExpired('powershell.exe', 80)) as run:
+            with self.assertRaisesRegex(GearScanError, '等待 Fribbels 超时'):
+                scanner._command('export')
+            with self.assertRaisesRegex(GearScanError, '收尾等待超时'):
+                scanner._command('cancel', cleanup=True)
+        self.assertEqual([call.kwargs['timeout'] for call in run.call_args_list], [80, 15])
+
+    @unittest.skipUnless(os.name == 'nt' and shutil.which('powershell.exe'), 'Windows PowerShell is required')
+    def test_stop_helper_limits_wait_and_leaves_parsing_in_fribbels(self):
+        folder = self.root / 'bot'
+        folder.mkdir()
+        source = Path(__file__).resolve().parents[1] / 'bot' / 'fribbels_uia.ps1'
+        (folder / 'fribbels_uia.ps1').write_text(r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$source = [IO.File]::ReadAllText($env:E7_CANCEL_TEST_SOURCE, [Text.Encoding]::UTF8)
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$null, [ref]$null)
+$definition = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Stop-EquipmentScan'
+}, $true)
+. ([ScriptBlock]::Create($definition.Extent.Text))
+$started, $reading, $scanEnded, $gearResult = 'scanning', 'reading', 'failed', 'items'
+$stopNames = @('Stop scanning')
+$script:clicks = 0
+function Find-ImportControl { return 'button' }
+function Request-ScanStop($button) { $script:clicks += 1 }
+function Read-Status([switch]$waiting, [switch]$closingScan, $probe) {
+    if ($env:E7_CANCEL_TEST_MODE -eq 'parsing' -and $script:clicks) { return 'reading' }
+    return 'scanning'
+}
+try {
+    $result = Stop-EquipmentScan .5
+    [Console]::Out.WriteLine($result)
+} catch {
+    [Console]::Out.WriteLine($_.Exception.Message)
+    exit 1
+} finally {
+    if ($script:clicks -ne 1) { throw 'Stop must be requested exactly once' }
+}
+""", encoding='utf-8')
+        scanner = FribbelsScanner(self.exe, Event())
+        scanner.scanning = scanner.start_confirmed = True
+        with (patch('bot.fribbels.resource_root', return_value=self.root),
+              patch.dict(os.environ, {'E7_CANCEL_TEST_SOURCE': str(source), 'E7_CANCEL_TEST_MODE': 'parsing'})):
+            self.assertIn('仍在解析装备', scanner.cancel())
+            scanner.scanning = True
+            with patch.dict(os.environ, {'E7_CANCEL_TEST_MODE': 'unknown'}):
+                with self.assertRaisesRegex(GearScanError, '已请求停止 Fribbels 扫描'):
+                    scanner.cancel()
 
     def test_start_interrupted_after_click_can_finish_its_own_scan(self):
         scanner = FribbelsScanner(self.exe, Event())
@@ -192,7 +396,7 @@ try {
         scanner.assert_not_called()
 
     def test_prepare_failure_leaves_game_running(self):
-        failure = GearScanError('未能确认 Fribbels 的「全部」装备选项已选中')
+        failure = GearScanError('未能确认 Fribbels 的导入入口')
         with (patch('bot.fribbels.Device') as device,
               patch('bot.fribbels.FribbelsScanner') as scanner):
             scanner.return_value.prepare.side_effect = failure

@@ -25,6 +25,7 @@ STEPS = {
 
 class GearScanWorker(QThread):
     updated = Signal(dict)
+    logLine = Signal(str, str)
 
     def __init__(self, config, executable, data_root, parent=None, *, pending_export=None):
         super().__init__(parent)
@@ -40,8 +41,11 @@ class GearScanWorker(QThread):
         log_path = None
 
         def log(message):
+            self.logLine.emit("装备获取", message)
             if message.startswith("正在收尾"):
                 self.updated.emit({"detail": message})
+            elif message.startswith(("[device] 启动 MuMu 实例", "[device] 正在重试启动 MuMu 实例")):
+                self.updated.emit({"status": "正在启动 MuMu"})
             elif message.startswith("[device] 正在等待 MuMu ADB 就绪"):
                 self.updated.emit({"status": "正在等待 MuMu ADB 就绪"})
             elif message.startswith("正在启动 Fribbels 扫描"):
@@ -71,13 +75,18 @@ class GearScanWorker(QThread):
             def stage_changed(stage):
                 self.updated.emit({"step": int(stage), "status": STEPS[stage]})
 
+            def fribbels_ready(scanner):
+                if type(scanner.window_pid) is int and scanner.window_pid > 0:
+                    self.updated.emit({"fribbelsWindow": scanner.window, "fribbelsPid": scanner.window_pid})
+
             if self.pending_export is None:
                 path, count = scan_equipment(
                     self.config, self.executable, self.stop_event, log,
-                    progress=stage_changed, output_directory=directory,
+                    progress=stage_changed, fribbels_ready=fribbels_ready, output_directory=directory,
                 )
             else:
                 stage_changed(GearScanStage.SAVING)
+                fribbels_ready(self.pending_export.scanner)
                 log("正在继续导出本次扫描结果")
                 path, count = self.pending_export.save(self.stop_event, log, resume=True)
                 self.pending_export = None
@@ -87,7 +96,8 @@ class GearScanWorker(QThread):
             }
         except GearExportPending as error:
             self.pending_export = error.pending
-            self.result = {"status": "装备导出待继续", "detail": str(error), "outcome": "pending"}
+            status = "装备导出已中止" if self.stop_event.is_set() else "装备导出待继续"
+            self.result = {"status": status, "detail": str(error), "outcome": "pending"}
         except GearExportUnavailable as error:
             self.pending_export = None
             self.result = {"status": "无法继续导出", "detail": str(error), "outcome": "failed"}
@@ -106,8 +116,9 @@ class GearScanWorker(QThread):
                 "outcome": "failed",
             }
         finally:
-            if log_path is not None and self.result:
-                self.result["logPath"] = str(log_path)
+            if self.result:
+                if log_path is not None:
+                    self.result["logPath"] = str(log_path)
                 log(self.result["status"] + " · " + self.result["detail"])
             if lock is not None:
                 lock.unlock()

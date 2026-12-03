@@ -14,6 +14,10 @@ from .bot import BookmarkBot, BotStopped
 from .device import Device, GAME_PKG
 from .gear_scan import GearScanError, gear_count, open_all_equipment
 from .paths import data_dir, points_file, resource_root
+from .process import ProcessCancelled, run_captured
+
+
+FRIBBELS_CANCEL_TIMEOUT = 15
 
 
 class GearScanStage(IntEnum):
@@ -67,6 +71,7 @@ class FribbelsScanner:
         self.start_confirmed = False
         self.stop_requested = False
         self.window = ''
+        self.window_pid = 0
         self.scan_requested_after = ''
         self.scan_process = ''
 
@@ -87,44 +92,42 @@ class FribbelsScanner:
                'E7_FRIBBELS_STOP_RECEIPT': str(stop_receipt or ''),
                'E7_FRIBBELS_ACCESSIBILITY': str(resource_directory / 'fribbels_accessibility.cs')}
         flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-        if self.stop_event.is_set() and not cleanup:
-            raise GearScanError('已取消装备扫描。')
-        with subprocess.Popen(['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', command],
-                              env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              creationflags=flags) as process:
-            timeout = time.monotonic() + 80
-            while True:
-                try:
-                    message, _ = process.communicate(timeout=.25)
-                    break
-                except subprocess.TimeoutExpired:
-                    if (self.stop_event.is_set() and not cleanup) or time.monotonic() >= timeout:
-                        process.kill()
-                        process.communicate()
-                        if self.stop_event.is_set() and not cleanup:
-                            raise GearScanError('已取消装备扫描。')
-                        if cleanup:
-                            raise GearScanError('Fribbels 收尾等待超时，请查看导入页。')
-                        raise GearScanError('等待 Fribbels 超时，请查看导入页面。')
+        timeout = {'prepare': 95, 'cancel': FRIBBELS_CANCEL_TIMEOUT}.get(action, 80)
+        try:
+            completed = run_captured(
+                ['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', command],
+                timeout=timeout, stop_event=None if cleanup else self.stop_event,
+                env=env, stderr=subprocess.DEVNULL, creationflags=flags,
+            )
+        except ProcessCancelled as error:
+            raise GearScanError('已取消装备扫描。') from error
+        except subprocess.TimeoutExpired as error:
+            message = 'Fribbels 收尾等待超时，请查看导入页。' if cleanup else '等待 Fribbels 超时，请查看导入页面。'
+            raise GearScanError(message) from error
         details = []
-        stage = {'prepare': '预检', 'start': '开始扫描', 'export': '保存装备', 'collect': '续导出'}.get(action)
-        for line in message.decode('utf-8', 'replace').splitlines():
+        stage = {'prepare': '预检', 'start': '开始扫描', 'cancel': '停止扫描',
+                 'export': '保存装备', 'collect': '续导出'}.get(action)
+        for line in completed.stdout.decode('utf-8', 'replace').splitlines():
             if stage and re.fullmatch(r'foreground:[1-3]', line):
                 self.log(f'Fribbels {stage}阶段尝试切到前台（第 {line[-1]}/3 次）')
+            elif action == 'start' and line == 'equipment-filter-unconfirmed':
+                self.log('[!] 未确认 Fribbels 已选中「全部」，按当前装备筛选继续。')
             else:
                 details.append(line)
         details = '\n'.join(details).strip()
-        if process.returncode == 2 and action in ('collect', 'export'):
+        if completed.returncode == 2 and action in ('collect', 'export'):
             raise GearExportUnavailable(details or '本次装备结果已无法继续导出。')
-        if process.returncode:
+        if completed.returncode:
             raise GearScanError(details or 'Fribbels 操作失败，请查看导入页面。')
         return details
 
     def prepare(self):
-        window, _, source = self._command('prepare').partition('|')
+        window, _, details = self._command('prepare').partition('|')
+        source, _, pid = details.partition('|')
         if not window.isdecimal():
             raise GearScanError('未找到可用的 Fribbels 导入窗口。')
         self.window = window
+        self.window_pid = int(pid) if pid.isdecimal() else 0
         return source
 
     def start(self):
@@ -170,6 +173,7 @@ class FribbelsScanner:
         status = self._finish_scan('cancel')
         summaries = {
             'result-retained': 'Fribbels 已停止扫描，本次结果保留在导入页。',
+            'parsing': 'Fribbels 已停止扫描，仍在解析装备。结果可在导入页查看。',
             'stopped': '已确认 Fribbels 停止扫描。',
         }
         if status not in summaries:
@@ -180,24 +184,24 @@ class FribbelsScanner:
         return summaries[status]
 
 
-def scan_equipment(config, executable, stop_event, log, *, progress=None, output_directory=None):
+def scan_equipment(config, executable, stop_event, log, *, progress=None, fribbels_ready=None,
+                   output_directory=None):
     progress = progress or (lambda _stage: None)
     if stop_event.is_set():
         raise BotStopped('已取消装备获取。')
     progress(GearScanStage.PREPARING)
     log('正在检查 MuMu 设备配置')
-    device = Device(index=config.get('mumu_index'), mumu_dir=config.get('mumu_dir') or None, log=log)
-    device.stop_event = stop_event
+    device = Device(index=config.get('mumu_index'), mumu_dir=config.get('mumu_dir') or None,
+                    log=log, stop_event=stop_event, interruptible_adb=True)
     scanner = None
     needs_cleanup = True
     try:
         scanner = FribbelsScanner(executable, stop_event, log)
-        log('正在检查 Fribbels 的装备导入页')
+        log('正在准备 Fribbels，已打开的实例会先正常退出再重新启动')
         window_source = scanner.prepare()
-        if window_source == 'opened':
-            log('已由工具箱启动 Fribbels，使用完整辅助功能及关闭原生窗口遮挡检测的参数')
-        elif window_source == 'existing':
-            log('正在使用已打开的 Fribbels 窗口，沿用其原有启动参数')
+        if window_source in ('opened', 'restarted'):
+            action = '重新启动' if window_source == 'restarted' else '启动'
+            log(f'已由工具箱{action} Fribbels，启用完整辅助功能并关闭原生窗口遮挡检测')
         directory = Path(output_directory) if output_directory is not None else (
             data_dir() / 'equipment' / (time.strftime('%Y%m%d-%H%M%S') + '-' + uuid4().hex[:8])
         )
@@ -206,6 +210,8 @@ def scan_equipment(config, executable, stop_event, log, *, progress=None, output
         )
         bot._check_stop()
         progress(GearScanStage.STARTING_SCAN)
+        if fribbels_ready is not None:
+            fribbels_ready(scanner)
         if not device.is_running() and not device.launch():
             bot._check_stop()
             raise GearScanError('MuMu 未能启动。')
@@ -253,7 +259,7 @@ def scan_equipment(config, executable, stop_event, log, *, progress=None, output
     finally:
         try:
             if scanner is not None and scanner.scanning and needs_cleanup:
-                log('正在收尾 Fribbels 扫描，等待确认扫描和解析状态')
+                log(f'正在收尾 Fribbels 扫描，最多等待 {FRIBBELS_CANCEL_TIMEOUT} 秒')
                 try:
                     summary = scanner.cancel()
                 except (GearScanError, OSError) as error:

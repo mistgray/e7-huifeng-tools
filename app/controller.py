@@ -13,7 +13,9 @@ from PySide6.QtCore import QIODevice, QObject, Property, QRect, QSaveFile, QTime
 from bot.items import BOOKMARK_AMOUNT, BOOKMARK_PRICE, MEDAL_AMOUNT, MEDAL_PRICE
 from bot.luck import P_BK, P_MD
 
+from . import __version__
 from .bookmarks import BookmarkRequest, BookmarkWorker, DeviceQuery, bookmark_evaluation, read_bookmark_history, snapshot
+from .console import ConsoleController
 from .gear_acquisition import GearScanWorker, STEPS
 from .history import END_STATUS, PAGE_SIZE, RECENT_CHOICES, TOTAL_FIELDS, DemoHistoryStore, SimulationProgress, display_record
 
@@ -59,11 +61,17 @@ class DemoController(QObject):
     devicesChanged = Signal()
     gearSettingsChanged = Signal()
     gearExportReady = Signal(QUrl)
+    gearReviewRequested = Signal()
+    gearStarted = Signal(str, int)
+    bookmarkStarted = Signal(str, int)
     completionReady = Signal(str, str, str, arguments=["mode", "title", "detail"])
 
-    def __init__(self, config_path, parent=None):
+    def __init__(self, config_path, parent=None, *, console=None):
         super().__init__(parent)
         self._config_path = config_path
+        self._real_root = config_path.parent / "data" / "bookmarks"
+        self._console = console if console is not None else ConsoleController(self._real_root.parent, self)
+        self._console.append("工具箱", f"e7灰风工具箱 {__version__} 已启动")
         self._config = self._read_config()
         self._notify_on_completion = self._config.get("notify_on_completion") is not False
         stored_theme = self._config.get("theme")
@@ -92,8 +100,9 @@ class DemoController(QObject):
         self._pending_gear_export = None
         self._run_mode = "simulation"
         self._real_stats = snapshot({})
+        self._bookmark_ready = False
+        self._bookmark_device_ready = False
         self._real_evaluation = {}
-        self._real_root = config_path.parent / "data" / "bookmarks"
         self._include_simulations = False
         self._include_abnormal = True
         self._recent_window = 500
@@ -141,6 +150,10 @@ class DemoController(QObject):
     @Property(str, notify=themeChanged)
     def theme(self):
         return self._theme
+
+    @Property(QObject, constant=True)
+    def console(self):
+        return self._console
 
     @Property(str, notify=settingsErrorChanged)
     def settingsError(self):
@@ -236,7 +249,8 @@ class DemoController(QObject):
             return {**self._gear_state, "mode": "equipment", "steps": len(STEPS)}
         if self._run_mode == "real":
             return {**self._real_stats, "status": self._status, "target": self._target, "mode": "real",
-                    "evaluation": self._real_evaluation}
+                    "evaluation": self._real_evaluation, "shopReady": self._bookmark_ready,
+                    "deviceReady": self._bookmark_device_ready}
         counts = self._simulation.counts if self._simulation is not None else {"bookmarks": 0, "medals": 0}
         return {
             "status": self._status,
@@ -364,6 +378,7 @@ class DemoController(QObject):
     def _begin_device_query(self, directory):
         if self.busy or self._device_query is not None:
             return
+        self._console.append("工具箱", "正在检测 MuMu 实例")
         self._device_error = ""
         self._device_query = DeviceQuery(directory, self)
         self._device_query.finished.connect(self._devices_ready)
@@ -386,6 +401,9 @@ class DemoController(QObject):
                 selected = choices[0]["index"] if len(choices) == 1 else -1
             self._device_path, self._devices, self._device_index = directory, choices, selected
             self._save_device_settings()
+            self._console.append("工具箱", f"MuMu 检测完成，共找到 {len(choices)} 个实例")
+        else:
+            self._console.append("工具箱", self._device_error, "warning")
         self.devicesChanged.emit()
 
     @Slot(int)
@@ -408,6 +426,10 @@ class DemoController(QObject):
     @Property("QVariantMap", notify=runChanged)
     def gearScan(self):
         return {**self._gear_state, "canResume": not self.busy and self._pending_gear_export is not None}
+
+    def log_task_window(self, message):
+        source = "装备小窗" if self._run_mode == "equipment" else "刷取小窗"
+        self._console.append(source, message)
 
     @Slot(QObject, result=QRect)
     def windowWorkArea(self, window):
@@ -433,6 +455,7 @@ class DemoController(QObject):
             return False
         if not fribbels_program(self._fribbels):
             self._gear_settings_error = "Fribbels 程序已无法访问，请重新选择。"
+            self._console.append("装备获取", self._gear_settings_error, "warning")
             self._fribbels = ""
             self.gearSettingsChanged.emit()
             return False
@@ -451,13 +474,17 @@ class DemoController(QObject):
     def _run_gear_worker(self, worker, *, resume=False):
         self._worker = worker
         self._worker.updated.connect(self._gear_progress)
+        self._worker.logLine.connect(self._console.append)
         self._worker.finished.connect(self._gear_finished)
         self._phase, self._run_mode = "running", "equipment"
         self._gear_state = {
             "status": "正在继续导出" if resume else "正在准备装备扫描",
             "detail": "", "step": len(STEPS) if resume else 0, "outcome": "", "logPath": "",
         }
+        self._console.append("装备获取", self._gear_state["status"])
         self.runChanged.emit()
+        target = ("", -1) if resume else (self._device_path, self._device_index)
+        self.gearStarted.emit(*target)
         self._worker.start()
         return True
 
@@ -482,7 +509,9 @@ class DemoController(QObject):
         if result.get("outcome") == "saved":
             self.gearExportReady.emit(QUrl.fromLocalFile(result["path"]))
         self.runChanged.emit()
-        if self._notify_on_completion and result.get("outcome") == "saved":
+        if result.get("outcome") in ("pending", "stopped"):
+            self.gearReviewRequested.emit()
+        elif self._notify_on_completion and result.get("outcome") == "saved":
             self.completionReady.emit("equipment", "装备获取已完成", f"已保存 {result['count']:,} 件装备。")
 
     @Slot(int, bool, result=bool)
@@ -497,19 +526,25 @@ class DemoController(QObject):
         request = BookmarkRequest(self._device_path, self._device_index, target, fast)
         self._worker = BookmarkWorker(request, self._real_root, self)
         self._worker.updated.connect(self._bookmark_progress)
+        self._worker.logLine.connect(self._console.append)
         self._worker.finished.connect(self._bookmark_finished)
         self._phase, self._run_mode = "running", "real"
         self._target = target
         self._status = "正在核对 MuMu 设备"
+        self._bookmark_ready = False
+        self._bookmark_device_ready = False
         self._real_stats = snapshot({})
         self._real_evaluation = bookmark_evaluation(self._real_stats)
+        mode = "快速模式" if fast else "普通模式"
+        self._console.append("刷取", f"开始刷取 · 计划 {target:,} 次 · {mode}")
         self.runChanged.emit()
+        self.bookmarkStarted.emit(request.directory, request.index)
         self._worker.start()
         return True
 
     @Slot(dict)
     def _bookmark_progress(self, updates):
-        if not self.busy or self._worker is None:
+        if self._run_mode != "real" or not self.busy or self._worker is None:
             return
         if "status" in updates and self._phase == "running":
             self._status = updates["status"]
@@ -517,6 +552,10 @@ class DemoController(QObject):
             self._real_stats = {key: updates[key] for key in self._real_stats}
         if "evaluation" in updates:
             self._real_evaluation = updates["evaluation"]
+        if updates.get("shopReady"):
+            self._bookmark_ready = True
+        if updates.get("deviceReady"):
+            self._bookmark_device_ready = True
         self.runChanged.emit()
 
     @Slot()
@@ -526,6 +565,7 @@ class DemoController(QObject):
         result = worker.result
         worker.deleteLater()
         self._phase = "finished"
+        self._bookmark_ready = False
         self._latest_result = result
         self._status = result["status"]
         self._real_stats = {key: result[key] for key in ("refreshes", "bookmarks", "medals", "skystones", "gold")}
@@ -545,6 +585,7 @@ class DemoController(QObject):
         self._target = target
         self._refreshes = self._step = 0
         self._simulation = SimulationProgress()
+        self._console.append("模拟刷取", f"开始模拟 · 计划 {target:,} 次")
         self._tick_timer.start()
         self.runChanged.emit()
         return True
@@ -556,7 +597,7 @@ class DemoController(QObject):
         self._phase = "stopping"
         self._status = "正在停止"
         if self._run_mode == "equipment":
-            self._gear_state = {**self._gear_state, "status": "正在停止装备获取"}
+            self._gear_state = {**self._gear_state, "status": "正在停止装备获取", "detail": "正在结束当前操作"}
         if self._worker is not None:
             self._worker.stop_event.set()
         else:
@@ -596,6 +637,7 @@ class DemoController(QObject):
         }
         self._latest_result = display_record(record)
         self._latest_result["evaluation"] = bookmark_evaluation(self._latest_result)
+        self._console.append("模拟刷取", f"{self._status} · 已刷新 {self._refreshes:,} 次")
         self._pending_runs.append(record)
         self._save_simulation_history()
         if self._include_simulations:

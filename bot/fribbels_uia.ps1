@@ -41,6 +41,9 @@ try {
             return
         }
         if ($handles.Count -eq 1) { return $handles[0] }
+        if ($action -eq 'prepare' -and $handles.Count -gt 1) {
+            throw '检测到同一安装的多个 Fribbels 窗口，请先处理这些窗口再开始扫描。'
+        }
         $visible = @($handles | Where-Object { ![FribbelsControl]::IsIconic([IntPtr]$_) })
         if ($visible.Count -eq 1) { return $visible[0] }
         if ($handles.Count -gt 1) { throw '检测到多个 Fribbels 窗口，请只保留要扫描的窗口。' }
@@ -269,17 +272,22 @@ try {
         return $status
     }
 
-    function Require-Idle {
+    function Require-Idle([switch]$beforeRestart) {
         $result = Find-ScanResultDialog -visible
         if ($result -and $result.Status -eq 'result-ready') {
             throw 'Fribbels 有一份尚未导出的扫描结果，请先保存。'
         }
-        $status = Wait-Value {
-            $statusText = Read-Status -waiting
-            if ($null -ne $statusText) { @{ Text = $statusText } }
-        } 4 '无法定位 Fribbels 的扫描状态框，请检查「自动导入装备」区。' -retryForeground
-        $status = $status.Text
-        if ([string]::IsNullOrWhiteSpace($status)) { $status = Read-Status -focus }
+        if ($beforeRestart) {
+            # An existing renderer may have an empty accessibility tree, which is why we restart.
+            $status = Read-Status -waiting
+        } else {
+            $status = Wait-Value {
+                $statusText = Read-Status -waiting
+                if ($null -ne $statusText) { @{ Text = $statusText } }
+            } 4 '无法定位 Fribbels 的扫描状态框，请检查「自动导入装备」区。' -retryForeground
+            $status = $status.Text
+            if ([string]::IsNullOrWhiteSpace($status)) { $status = Read-Status -focus }
+        }
         if ($status -match $started -or $status -match $reading) {
             throw 'Fribbels 已有装备扫描在进行，请先处理当前扫描。'
         }
@@ -299,80 +307,58 @@ try {
         $button.Invoke()
     }
 
-    function Stop-EquipmentScan([double]$stopSeconds = 12, [double]$readingSeconds = 45) {
+    function Stop-EquipmentScan([double]$stopSeconds = 8) {
         $timer = [Diagnostics.Stopwatch]::StartNew()
-        $deadline = $stopSeconds
         $requested = $env:E7_FRIBBELS_STOP_REQUESTED -eq '1'
         $startConfirmed = $env:E7_FRIBBELS_START_CONFIRMED -eq '1'
         $sawStatus = $false
         $sawScanning = $false
-        $sawReading = $false
         $probe = @{ Reads = 0; Empty = $true }
-        if ($requested) { $deadline = $readingSeconds }
         do {
             $ownsScan = $startConfirmed -or $requested
             $status = Read-Status -waiting -closingScan:$ownsScan -probe $probe
             if ($null -ne $status) { $sawStatus = $true }
             if ($status -eq 'result-ready' -or $status -match $gearResult) { return 'result-retained' }
-            if ($status -match $reading) {
-                if (!$sawReading -and !$requested) { $deadline = $timer.Elapsed.TotalSeconds + $readingSeconds }
-                $sawReading = $true
-            } elseif ($ownsScan -and ($status -eq 'scan-failed' -or $status -match $scanEnded)) {
+            if ($status -match $reading) { return 'parsing' }
+            if ($ownsScan -and ($status -eq 'scan-failed' -or $status -match $scanEnded)) {
                 return 'stopped'
-            } elseif (!$sawReading -and !$requested -and ($status -match $started -or
+            }
+            if (!$requested -and ($status -match $started -or
                     ([string]::IsNullOrWhiteSpace($status) -and (Find-OwnScanner)))) {
                 $sawScanning = $true
                 $end = Find-ImportControl 43 $stopNames
                 if ($end) {
                     $requested = $true
-                    $deadline = $timer.Elapsed.TotalSeconds + $readingSeconds
                     Request-ScanStop $end
                     $probe.Reads = 0
                 }
             }
-            if ($timer.Elapsed.TotalSeconds -lt $deadline) { Start-Sleep -Milliseconds 280 }
-        } while ($timer.Elapsed.TotalSeconds -lt $deadline)
-        if ($sawReading) { throw 'Fribbels 已停止扫描，等待装备解析结果超时，请查看导入页。' }
-        if ($requested) { throw '已请求停止 Fribbels 扫描，未读到停止或解析状态。' }
+            if ($timer.Elapsed.TotalMilliseconds -ge 500 -and $timer.Elapsed.TotalSeconds -lt $stopSeconds) {
+                Show-FribbelsForRecognition
+            }
+            if ($timer.Elapsed.TotalSeconds -lt $stopSeconds) { Start-Sleep -Milliseconds 280 }
+        } while ($timer.Elapsed.TotalSeconds -lt $stopSeconds)
+        if ($requested) { throw '已请求停止 Fribbels 扫描，请在导入页查看状态。' }
         if ($sawScanning) { throw 'Fribbels 仍在扫描，未找到可用的「停止扫描」按钮。' }
         if (!$sawStatus) { throw '收尾时无法读取 Fribbels 导入页的扫描状态。' }
         throw '未能确认本次 Fribbels 扫描的状态，请查看导入页。'
     }
 
-    function Confirm-AllEquipment {
+    function Prefer-AllEquipment {
         $names = @('All', '全部', '所有')
-        $timer = [Diagnostics.Stopwatch]::StartNew()
-        $attempts = 0
-        $nextAttempt = 0
-        $sawOption = $false
-        $lostOption = $false
-        $lastClickFailed = $false
-        do {
-            $option = Find-ImportControl 45 $names
-            if ($option) {
-                $sawOption = $true
+        try {
+            for ($check = 0; $check -lt 2; $check++) {
+                $option = Find-ImportControl 45 $names
+                if (!$option) { break }
                 $visible = $option.VisibleRadioSelection([IntPtr]$window)
                 if ($visible -eq $true -or ($null -eq $visible -and $option.IsChecked)) { return }
-                if ($null -eq $visible -and ![FribbelsControl]::IsInForeground([IntPtr]$window) -and
-                        $foreground.Attempts -lt 3) {
-                    Show-FribbelsForRecognition
-                } elseif ($attempts -lt 2 -and $timer.Elapsed.TotalSeconds -ge $nextAttempt) {
-                    # Reapplying the same radio option does not toggle it off.
-                    $lastClickFailed = !$option.TryInvoke()
-                    $attempts += 1
-                    $nextAttempt = $timer.Elapsed.TotalSeconds + 4
-                }
-            } else {
-                if ($sawOption) { $lostOption = $true }
-                Show-FribbelsForRecognition
+                if ($check -eq 1 -or !$option.TryInvoke()) { break }
+                Start-Sleep -Milliseconds 280
             }
-            Start-Sleep -Milliseconds 280
-        } while ($timer.Elapsed.TotalSeconds -lt 10)
-        if (!$sawOption) { throw '未找到 Fribbels 的「全部」装备选项。请将 Fribbels 切到前台，展开「自动导入装备」后重试。' }
-        $detail = if ($lastClickFailed) { 'Fribbels 未响应选项操作' }
-                  elseif ($lostOption) { '选项曾暂时读不到' }
-                  else { '一直未能核对画面或辅助功能的选中状态' }
-        throw "未能确认 Fribbels 的「全部」装备选项已选中（已尝试 $attempts 次，$detail）。请将 Fribbels 切到前台，露出该选项后重试。"
+        } catch [Runtime.InteropServices.COMException] {
+            # Scanning also works with the current filter if the radio control is unavailable.
+        }
+        [Console]::Out.WriteLine('equipment-filter-unconfirmed')
     }
 
     function Find-SaveDialog {
@@ -411,23 +397,52 @@ try {
         exit 2
     }
 
-    $window = Find-Window
-    $openedByToolbox = $false
-    if (!$window -and $action -eq 'prepare') {
-        # Keep the Windows accessibility tree available when another window fully covers Fribbels.
+    function Find-ConfiguredFribbelsProcesses {
+        Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($exe)) -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -eq $exe }
+    }
+
+    function Open-FribbelsForScan($window) {
+        $source = 'opened'
+        if (!$window -and (Find-ConfiguredFribbelsProcesses)) {
+            $window = Wait-Value { Find-Window } 6 'Fribbels 已在运行，但未找到主窗口。请从 Fribbels 正常退出后重试。'
+        }
+        if ($window) {
+            # A minimized old window can be closed normally. The new one is checked below.
+            $checkingBeforeScan = $false
+            $windowOwner = $uia::FromHandle([IntPtr]$window).Current.ProcessId
+            if (Find-SaveDialog) { throw 'Fribbels 的保存窗口仍开着，请完成保存后再获取装备。' }
+            Require-Idle -beforeRestart
+            $owner = Get-Process -Id $windowOwner -ErrorAction SilentlyContinue
+            if ($owner -and !$owner.HasExited) {
+                if ($owner.Path -ne $exe -or $owner.MainWindowHandle.ToInt64() -ne [long]$window) {
+                    throw '无法确认要重启的 Fribbels 主窗口，请关闭 Fribbels 后重试。'
+                }
+                if (!$owner.CloseMainWindow()) {
+                    throw 'Fribbels 未接受关闭请求。请保存工作并正常退出后重试。'
+                }
+            }
+            $null = Wait-Value { !(Find-ConfiguredFribbelsProcesses) } 12 `
+                'Fribbels 在 12 秒内未退出。请处理窗口里的提示并正常退出，再重试。'
+            $source = 'restarted'
+        }
+
+        # Keep the Windows accessibility tree available when another window covers Fribbels.
         $launchArgs = @('--force-renderer-accessibility=complete', '--disable-features=CalculateNativeWinOcclusion')
         Start-Process -FilePath $exe -ArgumentList $launchArgs `
             -WorkingDirectory (Split-Path -Parent $exe) -WindowStyle Normal
         $window = Wait-Value { Find-Window } 24 'Fribbels 未能打开，请确认它能正常运行。'
-        $openedByToolbox = $true
+        return @{ Window = $window; Source = $source }
     }
-    if (!$window) {
+
+    $window = Find-Window
+    if (!$window -and $action -ne 'prepare') {
         if ($action -in @('export','collect')) { Stop-ExportRecovery '原扫描对应的 Fribbels 窗口已关闭。' }
         throw '扫描使用的 Fribbels 窗口已关闭，请重新开始。'
     }
-    Assert-FribbelsVisibleForPreflight
+    if ($action -ne 'prepare') { Assert-FribbelsVisibleForPreflight }
     if ($action -eq 'cancel') { [FribbelsControl]::RestoreIfMinimized([IntPtr]$window) }
-    $windowOwner = $uia::FromHandle([IntPtr]$window).Current.ProcessId
+    if ($action -ne 'prepare') { $windowOwner = $uia::FromHandle([IntPtr]$window).Current.ProcessId }
     $scannerFile = Join-Path (Split-Path -Parent $exe) 'data\py\scanner.py'
     $escapedScannerFile = [regex]::Escape($scannerFile)
     $scannerArgument = '(?:^|\s)(?:"' + $escapedScannerFile + '"|' + $escapedScannerFile + ')(?=\s|$)'
@@ -446,6 +461,11 @@ try {
     $titles = @('Import gear automatically', '自动导入装备', '自動匯入裝備')
 
     if ($action -eq 'prepare') {
+        $opened = Open-FribbelsForScan $window
+        $window = $opened.Window
+        $windowOwner = $uia::FromHandle([IntPtr]$window).Current.ProcessId
+        $scannerProbe = @{ Available = (Test-Path -LiteralPath $scannerFile -PathType Leaf); Next = [datetime]::MinValue; Matches = @() }
+        Assert-FribbelsVisibleForPreflight
         $result = Find-ScanResultDialog -visible
         if ($result -and $result.Status -eq 'result-ready') {
             throw 'Fribbels 有一份尚未导出的扫描结果，请先保存。'
@@ -480,12 +500,11 @@ try {
         $null = Wait-Value { Find-ImportControl 43 $startNames } `
             8 '未能读取 Fribbels 的自动导入装备区。请展开该区域后重试。' -retryForeground
         Require-Idle
-        Confirm-AllEquipment
-        $windowSource = if ($openedByToolbox) { 'opened' } else { 'existing' }
-        [Console]::Out.WriteLine("$window|$windowSource")
+        [Console]::Out.WriteLine("$window|$($opened.Source)|$windowOwner")
     } elseif ($action -eq 'start') {
+        Show-FribbelsForRecognition
         Require-Idle
-        Confirm-AllEquipment
+        Prefer-AllEquipment
         Require-Idle
         $start = Wait-Value { Find-ImportControl 43 $startNames } `
             4 '找不到 Fribbels 开始扫描按钮。' -retryForeground

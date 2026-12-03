@@ -26,6 +26,32 @@ class BookmarkWorkerTests(unittest.TestCase):
         self.assertEqual(self.worker.result["status"], "已停止")
         self.assertFalse(self.root.exists())
 
+    def test_fast_start_fallback_is_reported_with_subsequent_progress(self):
+        received = Mock()
+        self.worker.updated.connect(received)
+        self.worker._on_log("[fast] 正在核对天空石余额")
+        self.worker._on_log("[!] 快速刷取开启失败，本局使用普通模式: 无法可靠识别天空石余额")
+        self.worker._confirmed({"refreshes": 1, "bookmarks": 0, "medals": 0})
+        self.assertEqual([entry.args[0]["status"] for entry in received.call_args_list],
+                         ["正在核对天空石余额", "快刷未就绪 · 改用普通模式", "正在刷取秘密商店 · 普通模式"])
+
+    def test_store_startup_and_network_recovery_publish_distinct_statuses(self):
+        received = Mock()
+        self.worker.updated.connect(received)
+        self.worker._on_log("[nav] 恢复商店：大厅")
+        self.worker._shop_ready()
+        self.worker._on_log("[nav] 恢复商店：网络重连倒计时或等待提示")
+        self.worker._on_log("[network] 尚未识别到可点击重试提示，继续等待网络重连")
+        self.worker._on_log("[network] 服务器连接已中断，重新连接游戏")
+        self.worker._on_log("[device] 正在重新连接模拟器 ...")
+        self.worker._on_log("[boot] 恢复失败, 正在重启游戏 ...")
+        self.worker._on_log("[nav] 恢复商店：大厅")
+        self.worker._confirmed({"refreshes": 1, "bookmarks": 0, "medals": 0})
+        self.assertEqual([entry.args[0]["status"] for entry in received.call_args_list], [
+            "正在打开秘密商店", "正在刷取秘密商店", "等待游戏网络重连",
+            "正在重连游戏", "正在重连 MuMu ADB", "正在重启第七史诗", "正在恢复商店", "正在刷取秘密商店",
+        ])
+
     def test_confirmed_progress_reaches_history_without_recounting(self):
         stats = {
             "refreshes": 30, "found": {"mul_誓约书签": 5, "mul_神秘奖牌": 50},
@@ -47,7 +73,9 @@ class BookmarkWorkerTests(unittest.TestCase):
             bot.run.side_effect = publish
             bot.finish_diagnostics.side_effect = OSError("diagnostics unavailable")
             received = Mock()
+            live_logs = []
             self.worker.updated.connect(received)
+            self.worker.logLine.connect(lambda source, line: live_logs.append((source, line)))
             with self.assertLogs(level="ERROR"):
                 self.worker.run()
             self.assertIs(device.stop_event, self.worker.stop_event)
@@ -57,8 +85,12 @@ class BookmarkWorkerTests(unittest.TestCase):
             device.close.assert_called_once()
         self.assertEqual(self.worker.result["skystones"], 87)
         self.assertEqual(self.worker.result["gold"], 620000)
+        self.assertTrue(any(source == "刷取" and "游戏响应较慢" in line for source, line in live_logs))
+        log_path, = self.root.glob("logs/*/*.log")
+        self.assertIn("游戏响应较慢", log_path.read_text(encoding="utf-8"))
         updates = [call.args[0] for call in received.call_args_list]
         self.assertIn({"status": "响应较慢 · 等待刷新结果"}, updates)
+        self.assertIn({"status": "正在连接 MuMu", "deviceReady": True}, updates)
         self.assertEqual(updates[-1]["status"], "正在刷取秘密商店")
         self.assertEqual(updates[-1]["refreshes"], 30)
         self.assertEqual(updates[-1]["evaluation"], self.worker.result["evaluation"])

@@ -75,6 +75,11 @@ class SkyReader:
         self.icon = assets.sky_icon
         self.icon_edges = _icon_edges(self.icon)
         self.auto_battle = assets.sky_auto_battle
+        self.last_rejection = ""
+
+    def _reject(self, detail):
+        self.last_rejection = detail
+        return None
 
     def _text_bounds(self, image):
         """通过不随挂机状态改变的时钟指针定位金额右端，保留截断检查。"""
@@ -93,8 +98,9 @@ class SkyReader:
 
     @measured("operations", "recognition.wallet")
     def read(self, image):
+        self.last_rejection = ""
         if image.size != (1280, 720):
-            return None
+            return self._reject("截图尺寸不符")
         left, top = SKY_ICON_SEARCH[:2]
         rgb = np.asarray(image.crop(SKY_ICON_SEARCH).convert("RGB"))
         # 轮廓减小购买光效、背景底色变化对图标定位的影响。
@@ -102,20 +108,20 @@ class SkyReader:
                                    cv2.TM_CCOEFF_NORMED)
         _, score, _, (x, y) = cv2.minMaxLoc(scores)
         if score < .92:
-            return None
+            return self._reject("天空石图标相似度不足（%.3f）" % score)
         # 排除另一个同样可信的图标；相邻像素属于同一匹配峰。
         scores[max(0, y - 4):y + 5, max(0, x - 8):x + 9] = -1
         if float(scores.max()) > score - .05:
-            return None
+            return self._reject("有多个天空石图标候选")
         if not 11 <= top + y <= 15:
-            return None
+            return self._reject("天空石图标不在预期高度")
         bounds = self._text_bounds(image)
         if bounds is None:
-            return None
+            return self._reject("无法确认挂机控件的位置")
         text_right, end = bounds
         start = x + self.icon.shape[1] - 1
         if start >= end - left:
-            return None
+            return self._reject("金额取图范围无效")
         mask = _white_ink(rgb[y + 7:y + 35, start:end - left])
         _, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
         parts, punctuation = [], []
@@ -130,33 +136,33 @@ class SkyReader:
                 punctuation.append((x, y, width, height))
             else:
                 # 大小不符或碰到取框边缘的笔画不能静默丢弃。
-                return None
+                return self._reject("金额笔画尺寸或位置不符")
         if not 1 <= len(parts) <= 6:
-            return None
+            return self._reject("金额位数不符")
         parts.sort(key=lambda item: item[0])
         if (not 2 <= parts[0][0] - 1 <= 9
                 or not text_right[0] <= left + start + parts[-1][0] + parts[-1][2] <= text_right[1]
                 or max(p[1] for p in parts) - min(p[1] for p in parts) > 1
                 or max(p[3] for p in parts) - min(p[3] for p in parts) > 1):
-            return None
+            return self._reject("金额首尾位置或数字基线不符")
         tokens = []
         for x, y, width, height, part in parts:
             scores = sorted((float(np.mean((examples - part) ** 2, axis=(1, 2)).min()), digit)
                             for digit, examples in self.digits.items())
             if scores[0][0] > .17 or scores[1][0] - scores[0][0] < .015:
-                return None
+                return self._reject("有数字无法可靠辨认")
             tokens.append((x, width, scores[0][1]))
         for x, y, width, height in punctuation:
             if not 2 <= y + height - max(p[1] + p[3] for p in parts) <= 5:
-                return None
+                return self._reject("金额分隔符位置不符")
             tokens.append((x, width, ","))
         tokens.sort()
         if any(not 1 <= b[0] - (a[0] + a[1]) <= 8 for a, b in zip(tokens, tokens[1:])):
-            return None
+            return self._reject("金额字符间距不符")
         text = "".join(token[2] for token in tokens)
         value = int("".join(token[2] for token in tokens if token[2] != ","))
         # 逗号和首尾间距同时核对，避免只读到被裁切金额的一部分。
-        return value if text == format(value, ",") else None
+        return value if text == format(value, ",") else self._reject("金额逗号分组不符")
 
 
 def compare_rows(before, after, regions, threshold=.98, tolerance=1, inset=25):

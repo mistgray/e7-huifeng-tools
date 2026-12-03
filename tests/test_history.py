@@ -80,6 +80,39 @@ class DemoHistoryStoreTests(unittest.TestCase):
         self.assertEqual((recent["refreshes"], recent["bookmarks"], recent["medals"]), (200, 1, 1))
         self.assertFalse(recent["expanded"])
 
+    def test_trend_excludes_zero_refresh_records_and_uses_the_selected_sample_length(self):
+        root = self.store.path.parent / "bookmarks"
+        counts = (120, 0, 95, 110, 0, 120, 0)
+        runs = [{**completed_run(index), "ended_at": f"2026-11-29T{index:02d}:00:00+08:00",
+                 "target": 150, "refreshes": count, "skystones": count * 3,
+                 "bookmarks": 5 if count else 0, "medals": 0}
+                for index, count in enumerate(counts, 1)]
+        self.store.load_page(new_runs=runs)
+
+        short = read_bookmark_history(root, 0, PAGE_SIZE, simulations=self.store.path, recent=200)
+        self.assertEqual(short["count"], len(counts))
+        self.assertEqual(short["summary"]["refreshes"], sum(counts))
+        self.assertEqual([row["refreshes"] for row in short["rows"]].count(0), 3)
+        points = short["overview"]["trend"]
+        self.assertEqual([point["refreshes"] for point in points], [120, 95, 110, 120])
+        self.assertEqual([point["recentRefreshes"] for point in points], [120, 215, 205, 230])
+        self.assertEqual(short["overview"]["recent"]["refreshes"], 230)
+
+        long = read_bookmark_history(root, 0, PAGE_SIZE, simulations=self.store.path, recent=500)
+        self.assertEqual([point["refreshes"] for point in long["overview"]["trend"]], [120, 95, 110, 120])
+        self.assertEqual([point["recentRefreshes"] for point in long["overview"]["trend"]], [120, 215, 325, 445])
+
+    def test_trend_is_limited_to_the_latest_fifteen_nonzero_runs(self):
+        root = self.store.path.parent / "bookmarks"
+        counts = (*range(30, 50), 0)
+        runs = [{**completed_run(index), "ended_at": f"2026-11-29T10:{index:02d}:00+08:00",
+                 "refreshes": count, "skystones": count * 3}
+                for index, count in enumerate(counts, 1)]
+        self.store.load_page(new_runs=runs)
+        history = read_bookmark_history(root, 0, PAGE_SIZE, simulations=self.store.path, recent=200)
+        self.assertEqual([point["refreshes"] for point in history["overview"]["trend"]], list(range(35, 50)))
+        self.assertEqual(history["count"], len(counts))
+
     def test_abnormal_and_simulation_filters_apply_to_every_history_view(self):
         root = self.store.path.parent / "bookmarks"
         with closing(DataStore(root)) as store:

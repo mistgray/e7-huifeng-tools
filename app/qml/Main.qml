@@ -24,7 +24,7 @@ ApplicationWindow {
     property bool finishedTaskDismissed: false
     readonly property Item startupSurface: titleBar.parent
     readonly property int gutter: width >= 850 ? 28 : 18
-    signal completionPresentationRequested()
+    signal taskPresentationRequested()
 
     objectName: "toolboxWindow"
     title: "e7灰风工具箱"
@@ -238,6 +238,12 @@ ApplicationWindow {
             window.finishPendingClose()
         }
         function onDevicesChanged() { window.finishPendingClose() }
+        function onGearReviewRequested() {
+            if (!window.closeAfterTask) {
+                window.showPage("gear", true)
+                window.taskPresentationRequested()
+            }
+        }
         function onCompletionReady(mode, title, detail) {
             if (window.closeAfterTask)
                 return
@@ -245,7 +251,7 @@ ApplicationWindow {
             taskCompleted.title = title
             taskCompleted.detail = detail
             window.completionPending = true
-            window.completionPresentationRequested()
+            window.taskPresentationRequested()
             completionFallback.restart()
             window.update()
         }
@@ -465,6 +471,7 @@ ApplicationWindow {
                             { page: "shop", label: "秘密商店", glyph: "shop" },
                             { page: "gear", label: "装备评分", glyph: "diamond" },
                             { page: "history", label: "刷取历史", glyph: "history" },
+                            { page: "console", label: "控制台", glyph: "console" },
                             { page: "settings", label: "设置", glyph: "settings" }
                         ]
                         delegate: ActionButton {
@@ -554,6 +561,7 @@ ApplicationWindow {
                 case "gear": return gearPage
                 case "history": return historyPage
                 case "result": return resultPage
+                case "console": return consolePage
                 case "settings": return settingsPage
                 default: return homePage
                 }
@@ -608,6 +616,7 @@ ApplicationWindow {
                     text: taskBar.gearTask
                         ? (taskBar.finished ? (taskBar.snapshot.outcome === "saved"
                                                ? taskBar.snapshot.detail : "在装备页查看结果")
+                           : taskBar.stopping ? taskBar.snapshot.detail
                            : taskBar.snapshot.step ? "第 " + taskBar.snapshot.step + " / "
                                                    + taskBar.snapshot.steps + " 阶段" : "准备中")
                         : taskBar.snapshot.refreshes + " / " + taskBar.snapshot.target + " 次"
@@ -748,6 +757,14 @@ ApplicationWindow {
             equipment: window.equipment
             toolbox: window.toolbox
             onSettingsRequested: window.showPage("settings", true)
+        }
+    }
+    Component {
+        id: consolePage
+        ConsolePage {
+            theme: colors
+            logs: window.toolbox.console
+            viewportHeight: scroller.height - pageLoader.y - window.gutter
         }
     }
     Component {

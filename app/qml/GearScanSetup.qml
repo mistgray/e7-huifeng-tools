@@ -133,7 +133,16 @@ Rectangle {
             },
             UiText {
                 theme: panel.theme
-                text: "工具箱会在需要时将 Fribbels 切到前台。请保持 Fribbels 未最小化，切到前台后请勿遮挡窗口。"
+                text: "工具箱会按需将 MuMu 和 Fribbels 切到前台。"
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            },
+            UiText {
+                objectName: "gearScanHandsOffNotice"
+                theme: panel.theme
+                text: "运行期间请尽量不要操作电脑，避免切换、遮挡或最小化窗口。"
+                color: theme.danger
+                font.weight: Font.DemiBold
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
             },

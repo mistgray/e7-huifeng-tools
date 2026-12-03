@@ -1886,6 +1886,9 @@ class BookmarkBot:
                     if self._fast is not None:
                         self._disable_fast_mode(error)
                     continue
+                if self.on_run_ready is not None:
+                    self.on_run_ready()
+                    self.on_run_ready = None
                 # --- 扫描当前屏。单帧采样 (2026-09-19 合成发光压力测试验证:
                 #     色锚点失效时模板兜底扛到 glow=0.5, 远超真实发光强度;
                 #     frames=2 在无目标轮 (约95%) 白拍一帧+0.25s) ---
@@ -1948,10 +1951,6 @@ class BookmarkBot:
                 if self.stats.refreshes >= self.cfg["max_refresh"]:
                     self.end_status = "completed"
                     break
-                if self.on_run_ready is not None:
-                    self.on_run_ready()
-                    self.on_run_ready = None
-
                 # --- 界面自检: 不在商店(含滑动时离开) → 恢复后回循环头重新扫描 ---
                 # 复用扫描的最后一帧 (中间仅隔内存运算, 画面不可能变化), 不再重复截图
                 if not self.in_shop():

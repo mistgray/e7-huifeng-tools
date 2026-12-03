@@ -10,7 +10,7 @@ from PIL import Image
 
 from bot.bot import BookmarkBot, SHOP_MARKS
 from bot.fast_shop import FastShop
-from bot.fast_vision import BOTTOM_CENTERS, TOP_CENTERS
+from bot.fast_vision import BOTTOM_CENTERS, TOP_CENTERS, SKY_ICON_SEARCH
 from bot.network import NetworkRestart
 from bot.vision import rgb
 
@@ -121,6 +121,7 @@ class RefreshRecoveryTests(unittest.TestCase):
         self.bot.settlement = Mock()
         self.bot._start_fast_mode = Mock(side_effect=lambda: setattr(self.bot, "_fast", self.fast))
         actions = []
+        self.bot.on_run_ready = lambda: actions.append("ready")
         self.fast.scan_stock = lambda: actions.append("scan")
 
         restarted = self.make_fast()
@@ -143,10 +144,85 @@ class RefreshRecoveryTests(unittest.TestCase):
                                          if self.bot._fast_resume_pending else None)
 
         self.bot._run()
-        self.assertEqual(actions, ["scan", "refresh", "scan", "refresh", "scan"])
+        self.assertEqual(actions, ["ready", "scan", "refresh", "scan", "refresh", "scan"])
         self.assertEqual(self.bot.end_status, "completed")
         self.assertEqual(self.bot.stats.refreshes, 35)
         self.assertEqual(self.bot.stats.spent_diamond, 105)
+
+
+class FastStartupTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.clock = 0.
+        self.messages = []
+        with Image.open(ROOT / "tests/fixtures/fast_shop_top.png") as image:
+            self.top = image.convert("RGB")
+        self.device = SimpleNamespace(stop_event=Event(), fast_capture_active=False,
+                                      start_fast_capture=Mock(side_effect=self.start_native),
+                                      close=Mock(side_effect=self.close_native), tap=Mock())
+        self.bot = BookmarkBot(self.device, ROOT / "point_2026.lua",
+                               cfg={"save_dir": directory.name}, log=self.messages.append)
+        for mark in SHOP_MARKS:
+            for x, y, color in self.bot.p["cmp"][mark]:
+                self.top.putpixel((x, y), rgb(color))
+        self.unreadable = self.top.copy()
+        self.unreadable.paste((0, 0, 0), SKY_ICON_SEARCH)
+        self.bot._pause = self.advance
+        timer = patch("bot.bot.time.monotonic", side_effect=lambda: self.clock)
+        timer.start()
+        self.addCleanup(timer.stop)
+
+    def advance(self, seconds):
+        self.clock += seconds
+
+    def start_native(self, retry=False):
+        self.device.fast_capture_active = True
+        return True
+
+    def close_native(self):
+        self.device.fast_capture_active = False
+
+    def test_native_refusal_tries_adb_and_keeps_verified_source_for_scanning(self):
+        self.device.screenshot = Mock(side_effect=lambda: (
+            self.unreadable if self.device.fast_capture_active else self.top).copy())
+        self.assertTrue(self.bot._start_fast_mode())
+        self.assertEqual(self.bot._fast.balance, 13047)
+        self.assertGreaterEqual(self.clock, 4)
+        self.assertLess(self.clock, 5)
+        self.assertFalse(self.device.fast_capture_active)
+        self.assertTrue(any("已用 ADB 核对天空石余额" in entry for entry in self.messages))
+        with Image.open(self.directory / "startup-wallet-native.png") as screenshot:
+            self.assertEqual(screenshot.size, (260, 50))
+        self.assertFalse((self.directory / "startup-wallet-adb.png").exists())
+        self.bot._fast.buy_slot = Mock()
+        self.bot._fast.scroll_bottom = Mock()
+        self.bot._fast.scan_stock()
+        self.device.start_fast_capture.assert_called_once_with()
+        self.assertEqual(self.bot.stats.refreshes, 0)
+        self.device.tap.assert_not_called()
+
+    def test_both_sources_unreadable_finish_startup_without_charging(self):
+        self.device.screenshot = Mock(side_effect=self.unreadable.copy)
+        self.assertFalse(self.bot._start_fast_mode())
+        self.assertGreaterEqual(self.clock, 8)
+        self.assertLess(self.clock, 9)
+        self.assertTrue((self.directory / "startup-wallet-native.png").is_file())
+        self.assertTrue((self.directory / "startup-wallet-adb.png").is_file())
+        self.assertTrue(any("本局使用普通模式" in entry and "图标相似度不足" in entry
+                            for entry in self.messages))
+        self.assertEqual(self.bot.stats.spent_diamond, 0)
+        self.device.tap.assert_not_called()
+
+    def test_late_shop_entry_keeps_the_full_startup_window(self):
+        blank = Image.new("RGB", (1280, 720))
+        self.device.screenshot = Mock(side_effect=lambda: (blank if self.clock < 9 else self.top).copy())
+        self.assertTrue(self.bot._start_fast_mode())
+        self.assertGreaterEqual(self.clock, 9)
+        self.assertTrue(self.device.fast_capture_active)
+        self.device.close.assert_not_called()
+        self.assertFalse(list(self.directory.glob("startup-wallet-*.png")))
 
 
 if __name__ == "__main__":

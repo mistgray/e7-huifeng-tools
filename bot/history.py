@@ -1,9 +1,13 @@
 """历史展示口径：单局保留当时评价，近期曲线按各局结束时的最近 N 刷计算。"""
 import json
 import re
+from itertools import islice
 
 from .luck import luck, luck_single, P_BK, P_MD
 from .items import FRIEND_TARGET, FRIEND_AMOUNT
+
+
+MAX_TREND_POINTS = 15
 
 
 def _stored_stats(record):
@@ -22,26 +26,26 @@ def friendship_points(record):
 
 
 def summarize(records, target=500, partial_counts=None):
-    """总统计覆盖全部筛选记录；曲线最多取 300 个按时间排序的局。"""
+    """曲线显示最近有刷数的局，每个点按选定的近期刷数取样。"""
     summary = dict(runs=len(records), refreshes=0, bookmarks=0, medals=0,
                    gold=0, diamonds=0, minutes=0.0, friendship=0)
-    ordered = list(reversed(records))
-    count = len(ordered)
-    selected = {round(i * (count - 1) / 299) for i in range(300)} if count > 300 else set(range(count))
-    trend = []
-    for index, record in enumerate(ordered):
+    for record in reversed(records):
         for key in ("refreshes", "bookmarks", "medals", "gold", "diamonds", "minutes"):
             summary[key] += record[key]
         summary["friendship"] += friendship_points(record)
-        if index in selected:
-            single, _ = record_evaluation(record)
-            recent = recent_result((ordered[i] for i in range(index, -1, -1)),
-                                   target, partial_counts)
-            trend.append({"id": record["id"], "started_at": record["started_at"], "mode": record["mode"],
-                          "status": record.get("status", "completed"), "error": record.get("error", ""),
-                          "refreshes": record["refreshes"], "single": single["total"],
-                          "recent": recent["evaluation"]["total"], "recent_sample": recent})
     summary["evaluation"] = evaluate(summary["refreshes"], summary["bookmarks"], summary["medals"])
+
+    positive = [record for record in records if record["refreshes"] > 0]
+    count = min(len(positive), MAX_TREND_POINTS)
+    trend = []
+    for index in range(count - 1, -1, -1):
+        record = positive[index]
+        single, _ = record_evaluation(record)
+        recent = recent_result(islice(positive, index, None), target, partial_counts)
+        trend.append({"id": record["id"], "started_at": record["started_at"], "mode": record["mode"],
+                      "status": record.get("status", "completed"), "error": record.get("error", ""),
+                      "refreshes": record["refreshes"], "single": single["total"],
+                      "recent": recent["evaluation"]["total"], "recent_sample": recent})
     return summary, trend
 
 

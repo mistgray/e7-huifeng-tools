@@ -245,7 +245,7 @@ Rectangle {
             text: {
                 const point = chart.points[chart.selected]
                 if (!point)
-                    return "按任务时间从左到右排列，悬停可查看各局。"
+                    return "最近 " + chart.points.length + " 局 · 悬停可查看各局。"
                 const context = [point.time, point.mode === "simulation" ? "模拟" : "",
                                  point.status === "已完成" ? "" : point.status, point.refreshes + " 刷"]
                 if (chart.showSingle)

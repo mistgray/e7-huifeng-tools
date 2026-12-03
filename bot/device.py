@@ -25,6 +25,7 @@ import subprocess
 import time
 from pathlib import Path
 from .mumu import MuMuError, installation_files, read_instances, run_manager
+from .process import ProcessCancelled, run_captured
 from .timing import measured
 
 ADB_SERVER_PORT = "5039"
@@ -33,6 +34,10 @@ ADB_SERVER_PORT = "5039"
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 GAME_PKG = "com.zlongame.cn.epicseven"
+MUMU_LAUNCH_COMMAND_TIMEOUT = 10
+MUMU_STATE_QUERY_TIMEOUT = 3
+MUMU_PROCESS_START_GRACE = 15
+MUMU_STATUS_UNAVAILABLE_TIMEOUT = 15
 
 
 def rand_sleep(lo, hi):
@@ -43,11 +48,11 @@ def rand_sleep(lo, hi):
 class Device:
     """MuMu 模拟器设备封装。"""
 
-    def __init__(self, index=None, mumu_dir=None, jitter=6, log=print):
+    def __init__(self, index=None, mumu_dir=None, jitter=6, log=print, *, stop_event=None, interruptible_adb=False):
         self.jitter = jitter
         self.log = log
-        self.stop_event = None           # threading.Event, 由 BookmarkBot 注入;
-                                         # 等待循环据此可被打断 (2026-09-28 停止失效修复)
+        self.stop_event = stop_event
+        self._interruptible_adb = interruptible_adb
         self.mgr, self.adb_path = installation_files(mumu_dir)
         self.index = self._select_index(index)
         self.log("[device] 已选择 MuMu 实例 %d" % self.index)
@@ -77,7 +82,8 @@ class Device:
         raise MuMuError(message, "请选择 MuMu 设备")
 
     def _run_mgr(self, args, timeout=90):
-        return run_manager(self.mgr, args, timeout, self.log)
+        stop_event = self.stop_event if args[0] == "info" or args[-1] == "launch" else None
+        return run_manager(self.mgr, args, timeout, self.log, stop_event=stop_event)
 
     def instance_info(self, timeout=90):
         out = self._run_mgr(["info", "-v", str(self.index)], timeout=timeout)
@@ -85,25 +91,74 @@ class Device:
         if s < 0:
             return {}
         try:
-            return json.loads(out[s:])
-        except Exception:
+            info, _ = json.JSONDecoder().raw_decode(out[s:])
+        except ValueError:
             return {}
+        return info if isinstance(info, dict) and info.get("error_code") in (None, 0, "0") else {}
 
     def is_running(self):
-        return bool(self.instance_info().get("is_android_started"))
+        for _ in range(2):
+            if self._stop_requested():
+                return False
+            started = self.instance_info(timeout=MUMU_STATE_QUERY_TIMEOUT).get("is_android_started")
+            if type(started) is bool:
+                return started
+        return False
 
     def launch(self, timeout=240):
-        if self.stop_event is not None and self.stop_event.is_set():
-            return False
-        self.log("[device] 启动 MuMu 实例 %d ..." % self.index)
-        self._run_mgr(["control", "-v", str(self.index), "launch"], timeout=timeout)
-        for _ in range(timeout // 6):
-            if self._stop_sleep(6):
+        deadline = time.monotonic() + timeout
+        for attempt in range(2):
+            if self._stop_requested():
                 return False
-            if self.is_running():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if not attempt:
+                self.log("[device] 启动 MuMu 实例 %d ..." % self.index)
+            self._run_mgr(["control", "-v", str(self.index), "launch"],
+                          timeout=min(MUMU_LAUNCH_COMMAND_TIMEOUT, remaining))
+            try:
+                return self._wait_for_android_start(deadline)
+            except MuMuError as error:
+                if attempt or error.status not in ("MuMu 启动中断", "MuMu 未启动"):
+                    raise
+                self.log("[device] 正在重试启动 MuMu 实例 %d（1/1） · %s" % (self.index, error.status))
+        raise MuMuError("等待 MuMu 安卓启动超时，请检查所选实例。", "MuMu 启动超时")
+
+    def _wait_for_android_start(self, deadline):
+        start_grace = time.monotonic() + MUMU_PROCESS_START_GRACE
+        last_status = time.monotonic()
+        saw_process = False
+        stopped_reports = 0
+        while not self._stop_requested():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            info = self.instance_info(timeout=min(MUMU_STATE_QUERY_TIMEOUT, remaining))
+            if self._stop_requested():
+                return False
+            now = time.monotonic()
+            android_started = info.get("is_android_started")
+            if android_started is True:
                 self.log("[device] 模拟器已启动")
                 return True
-        return False
+            process_started = info.get("is_process_started")
+            if android_started is False or type(process_started) is bool:
+                last_status = now
+            elif now - last_status >= MUMU_STATUS_UNAVAILABLE_TIMEOUT:
+                raise MuMuError("连续无法读取 MuMu 实例状态，请检查多开管理器。", "无法读取启动状态")
+            if process_started is True:
+                saw_process = True
+            stopped_reports = stopped_reports + 1 if process_started is False else 0
+            if stopped_reports >= 2 and saw_process:
+                raise MuMuError("MuMu 实例在安卓就绪前已关闭。", "MuMu 启动中断")
+            if stopped_reports >= 2 and now >= start_grace:
+                raise MuMuError("MuMu 实例没有进入启动状态，请检查多开管理器。", "MuMu 未启动")
+            if self._stop_sleep(max(0, min(1, deadline - now))):
+                return False
+        if self._stop_requested():
+            return False
+        raise MuMuError("等待 MuMu 安卓启动超时，请检查所选实例。", "MuMu 启动超时")
 
     def restart(self):
         self.log("[device] 重启模拟器 ...")
@@ -124,12 +179,15 @@ class Device:
         """保留命令成功状态与原始输出，供截图失败时判断后续动作。"""
         if not self.adb_path:
             raise RuntimeError("adb.exe 不存在")
+        command = [str(self.adb_path)] + args
+        options = {"stderr": subprocess.STDOUT, "env": self._adb_env, "creationflags": _NO_WINDOW}
         try:
-            p = subprocess.run([str(self.adb_path)] + args, stdout=subprocess.PIPE,
-                               stderr=subprocess.STDOUT, timeout=timeout, env=self._adb_env,
-                               creationflags=_NO_WINDOW)
+            if self._interruptible_adb:
+                p = run_captured(command, timeout=timeout, stop_event=self.stop_event, **options)
+            else:
+                p = subprocess.run(command, stdout=subprocess.PIPE, timeout=timeout, **options)
             return p.returncode == 0, p.stdout
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, ProcessCancelled):
             return False, b""
 
     def _adb(self, args, timeout=40, binary=False):
@@ -437,18 +495,18 @@ class Device:
 
     @measured("operations", "input")
     def swipe(self, x1, y1, x2, y2, ms=350):
-        if not self._ensure():
+        if self._stop_requested() or not self._ensure() or self._stop_requested():
             return False
-        self._adb(["-s", self.serial, "shell",
-                   "input swipe %d %d %d %d %d" % (x1, y1, x2, y2, ms)], timeout=30)
-        return True
+        success, _ = self._adb_result(["-s", self.serial, "shell",
+                                       "input swipe %d %d %d %d %d" % (x1, y1, x2, y2, ms)], timeout=30)
+        return success
 
     @measured("operations", "input")
     def back(self):
-        if not self._ensure():
+        if self._stop_requested() or not self._ensure() or self._stop_requested():
             return False
-        self._adb(["-s", self.serial, "shell", "input", "keyevent", "KEYCODE_BACK"], timeout=30)
-        return True
+        success, _ = self._adb_result(["-s", self.serial, "shell", "input", "keyevent", "KEYCODE_BACK"], timeout=30)
+        return success
 
     def shell(self, cmd, timeout=40):
         if not self._ensure():
@@ -484,10 +542,14 @@ class Device:
         return ev.wait(seconds)
 
     def wait_foreground(self, pkg, timeout=120):
-        t0 = time.time()
-        while time.time() - t0 < timeout:
-            if pkg in self.foreground_package():
+        deadline = time.monotonic() + timeout
+        while not self._stop_requested() and time.monotonic() < deadline:
+            foreground = self.foreground_package()
+            if self._stop_requested():
+                return False
+            if foreground == pkg:
                 return True
-            if self._stop_sleep(random.uniform(2, 4)):
-                return False             # 停止请求: 立即放弃等待
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or self._stop_sleep(min(remaining, random.uniform(2, 4))):
+                break
         return False

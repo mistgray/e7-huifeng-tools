@@ -23,4 +23,7 @@ QtObject {
     readonly property color danger: dark ? "#ffb9c4" : "#8e3147"
     readonly property color dangerWash: dark ? "#4c293b" : "#f9e6ec"
     readonly property color success: dark ? "#a6dfc5" : "#22664e"
+    readonly property color logBookmark: dark ? "#8dd8f6" : "#075e88"
+    readonly property color logMedal: dark ? "#ffbc8a" : "#903b19"
+    readonly property color logWarning: dark ? "#f1d384" : "#785611"
 }
