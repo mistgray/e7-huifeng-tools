@@ -90,7 +90,7 @@ class DeviceQuery(QThread):
                 ],
             }
         except MuMuError as error:
-            self.result = {"error": str(error)}
+            self.result = {"error": str(error), "locationMissing": error.status == "未找到 MuMu"}
         except Exception:
             logging.exception("Could not read MuMu devices")
             self.result = {"error": "读取 MuMu 设备失败，请检查安装目录后重试。"}

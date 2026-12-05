@@ -9,7 +9,7 @@ class ProcessCancelled(Exception):
     """The task stopped waiting for its helper process."""
 
 
-def run_captured(command, *, timeout, stop_event=None, **options):
+def run_captured(command, *, timeout, stop_event=None, on_poll=None, **options):
     if stop_event is not None and stop_event.is_set():
         raise ProcessCancelled
     deadline = monotonic() + timeout
@@ -24,10 +24,12 @@ def run_captured(command, *, timeout, stop_event=None, **options):
                     if remaining <= 0:
                         raise subprocess.TimeoutExpired(command, timeout)
                     try:
-                        code = process.wait(timeout=remaining if stop_event is None else min(.25, remaining))
+                        interval = min(.25, remaining) if stop_event is not None or on_poll is not None else remaining
+                        code = process.wait(timeout=interval)
                         break
                     except subprocess.TimeoutExpired:
-                        continue
+                        if on_poll is not None:
+                            on_poll()
             finally:
                 if process.poll() is None:
                     process.kill()

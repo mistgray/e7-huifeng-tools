@@ -3,6 +3,27 @@ import QtQuick
 QtObject {
     required property bool dark
     required property bool animations
+    property int effectsMode: 0
+    property int visualMode: 0
+    readonly property bool refined: effectsMode > 0
+    readonly property bool expressive: effectsMode >= 2
+    readonly property bool mixedEffects: effectsMode === 3
+    readonly property bool glow: visualMode > 0
+    readonly property bool layeredGlow: visualMode === 2
+    readonly property bool mixedVisuals: visualMode === 3
+
+    function luckAccent(tier) {
+        switch (tier) {
+        case "超级大欧皇":
+        case "超级大非酋":
+            return 2
+        case "！？欧欧？！":
+        case "！？非非？！":
+            return 1
+        default:
+            return 0
+        }
+    }
 
     readonly property color canvas: dark ? "#151724" : "#f4f4fa"
     readonly property color chrome: dark ? "#191b2a" : "#fafaff"

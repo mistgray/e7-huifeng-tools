@@ -14,6 +14,15 @@ Rectangle {
     color: theme.surface
     border.color: theme.line
 
+    AccentGlow {
+        anchors.fill: parent
+        theme: card.theme
+        tone: card.overall.rated ? card.overall.color : card.theme.accent
+        strength: card.overall.rated ? .84 : 0
+        cornerRadius: card.radius
+        lightY: .07
+    }
+
     ColumnLayout {
         id: content
         anchors.fill: parent
@@ -23,7 +32,11 @@ Rectangle {
         RowLayout {
             Layout.fillWidth: true
             spacing: 10
-            Icon { name: "sparkle"; color: card.theme.accent }
+            Icon {
+                name: "sparkle"
+                color: card.theme.glow && card.overall.rated
+                    ? Qt.tint(card.theme.accent, Qt.alpha(card.overall.color, .58)) : card.theme.accent
+            }
             UiText {
                 theme: card.theme
                 text: card.title
@@ -35,6 +48,7 @@ Rectangle {
             LuckBadge {
                 theme: card.theme
                 rating: card.overall
+                prominent: true
             }
         }
 

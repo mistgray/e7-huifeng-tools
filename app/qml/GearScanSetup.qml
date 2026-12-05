@@ -4,14 +4,20 @@ import QtQuick.Layouts
 
 Rectangle {
     id: panel
+    objectName: "gearAcquisitionCard"
     required property Theme theme
     required property var toolbox
     signal settingsRequested
     readonly property var settings: toolbox.gearSettings
     readonly property var result: toolbox.gearScan
     readonly property var devices: toolbox.deviceInfo
+    readonly property var environment: toolbox.fribbelsEnvironment
+    readonly property bool configured: environment.ready && devices.directory.length > 0 && devices.selected >= 0
+    readonly property bool needsConfiguration: !devices.checking && !environment.checking
+                                  && !toolbox.fribbelsInstallers.state.active && !configured
     readonly property bool ready: !toolbox.busy && !devices.checking
-                                  && settings.executable.length > 0 && devices.selected >= 0
+                                  && !toolbox.fribbelsInstallers.state.active
+                                  && configured
     implicitHeight: content.implicitHeight + 36
     color: theme.surface
     border.color: theme.line
@@ -43,7 +49,10 @@ Rectangle {
             UiText {
                 theme: panel.theme
                 text: (panel.devices.selectedLabel || "未选择 MuMu 实例") + " · "
-                      + (panel.settings.executable ? "Fribbels 已配置" : "未设置 Fribbels")
+                      + (panel.environment.checking ? "正在复检装备环境"
+                          : panel.environment.restartRequired ? "请重启 Windows 后复检"
+                          : panel.environment.ready ? "装备环境就绪"
+                          : "请在设置中完成 Fribbels、Java、Python 和 Npcap 配置")
                 color: theme.muted
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
@@ -66,14 +75,37 @@ Rectangle {
             Layout.fillWidth: true
             Accessible.role: Accessible.AlertMessage
         }
-        ActionButton {
-            objectName: "openGearScanConfirmation"
-            theme: panel.theme
-            text: "确认获取装备"
-            appearance: "primary"
-            endGlyph: "arrow"
-            enabled: panel.ready
-            onClicked: confirmation.open()
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 9
+
+            ActionButton {
+                objectName: "openGearScanConfirmation"
+                theme: panel.theme
+                text: "确认获取装备"
+                appearance: "primary"
+                endGlyph: "arrow"
+                enabled: panel.ready
+                onClicked: confirmation.open()
+            }
+            UiText {
+                theme: panel.theme
+                visible: panel.needsConfiguration
+                text: panel.environment.restartRequired ? "等待 Windows 重启后复检" : "装备环境未配置完成"
+                color: theme.logWarning
+                font.pixelSize: 13
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+            ActionButton {
+                objectName: "gearSetupRequiredButton"
+                theme: panel.theme
+                appearance: "link"
+                visible: panel.needsConfiguration
+                text: "前往设置"
+                onClicked: panel.settingsRequested()
+            }
+            Item { visible: !panel.needsConfiguration; Layout.fillWidth: true }
         }
         UiText {
             objectName: "gearScanDetail"

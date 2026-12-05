@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -6,7 +7,7 @@ from unittest.mock import patch
 
 from PySide6.QtCore import QUrl
 
-from app.equipment import EquipmentController, SCORE_URL
+from app.equipment import EquipmentController, SCORE_URL, shortcut_target
 
 
 class EquipmentControllerTests(unittest.TestCase):
@@ -45,6 +46,14 @@ class EquipmentControllerTests(unittest.TestCase):
         self.assertEqual(self.controller.selection["count"], 0)
         self.assertIn("缺少属性", self.controller.selection["error"])
 
+    def test_success_feedback_is_emitted_for_each_valid_selection_only(self):
+        selected = []
+        self.controller.selectionSucceeded.connect(lambda: selected.append(self.controller.selection["name"]))
+        self.write_export()
+        self.write_export()
+        self.controller.chooseFile(QUrl.fromLocalFile(str(self.folder / "missing.txt")))
+        self.assertEqual(selected, [self.path.name, self.path.name])
+
     def test_removed_file_disables_external_actions(self):
         self.write_export()
         self.path.unlink()
@@ -53,3 +62,56 @@ class EquipmentControllerTests(unittest.TestCase):
             open_url.assert_not_called()
         self.assertEqual(self.controller.selection["path"], "")
         self.assertIn("已无法访问", self.controller.selection["error"])
+
+
+@unittest.skipUnless(os.name == "nt", "Windows shortcuts require Windows")
+class EquipmentShortcutTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.data = self.root / "data"
+        self.documents = self.root / "Documents"
+        self.controller = EquipmentController(data_root=self.data)
+
+    def export(self, task):
+        path = self.data / "equipment" / task / "gear.txt"
+        path.parent.mkdir(parents=True)
+        item = {"gear": "Weapon", "main": {}, "substats": []}
+        path.write_text(json.dumps({"items": [item]}), encoding="utf-8")
+        os.utime(path, (1760000000, 1760000000))
+        return path
+
+    def test_existing_and_new_exports_with_the_same_time_keep_distinct_shortcuts(self):
+        first = self.export("task-a")
+        with patch("app.equipment.documents_folder", return_value=self.documents):
+            folder = Path(self.controller.prepareGearFolder().toLocalFile())
+            existing = next(folder.glob("gear-*.lnk"))
+            second = self.export("task-b")
+            self.controller.acceptExport(QUrl.fromLocalFile(str(second)))
+            self.assertEqual(Path(self.controller.prepareGearFolder().toLocalFile()), folder)
+        links = list(folder.glob("gear-*.lnk"))
+        self.assertEqual(len(links), 2)
+        self.assertEqual({shortcut_target(link) for link in links}, {first, second})
+        self.assertEqual(shortcut_target(existing), first)
+        self.controller.chooseFile(QUrl.fromLocalFile(str(existing)))
+        self.assertEqual(Path(self.controller.selection["path"]), first)
+        self.assertEqual(self.controller.selection["count"], 1)
+
+    def test_default_save_folder_shortcut_is_optional_and_follows_fribbels_settings(self):
+        with patch("app.equipment.documents_folder", return_value=self.documents):
+            folder = Path(self.controller.prepareGearFolder().toLocalFile())
+            self.assertEqual(list(folder.iterdir()), [])
+            default = self.documents / "FribbelsOptimizerSaves"
+            default.mkdir(parents=True)
+            self.controller.prepareGearFolder()
+            link = next(folder.glob("*.lnk"))
+            self.assertEqual(shortcut_target(link), default)
+
+            custom = self.root / "装备 文件夹"
+            custom.mkdir()
+            (default / "settings.ini").write_text(json.dumps({"settingDefaultPath": str(custom)}), encoding="utf-8")
+            self.controller.prepareGearFolder()
+            self.assertEqual(list(folder.glob("*.lnk")), [link])
+            result = self.controller.chooseFile(QUrl.fromLocalFile(str(link)))
+            self.assertEqual(Path(result.toLocalFile()), custom)

@@ -277,12 +277,15 @@ $stopNames = @('Stop scanning')
 $script:clicks = 0
 function Find-ImportControl { return 'button' }
 function Request-ScanStop($button) { $script:clicks += 1 }
+function Show-FribbelsForRecognition {}
 function Read-Status([switch]$waiting, [switch]$closingScan, $probe) {
     if ($env:E7_CANCEL_TEST_MODE -eq 'parsing' -and $script:clicks) { return 'reading' }
     return 'scanning'
 }
 try {
-    $result = Stop-EquipmentScan .5
+    # Allow the parsing case a second poll even when PowerShell starts cold.
+    $waitSeconds = if ($env:E7_CANCEL_TEST_MODE -eq 'parsing') { 2 } else { .5 }
+    $result = Stop-EquipmentScan $waitSeconds
     [Console]::Out.WriteLine($result)
 } catch {
     [Console]::Out.WriteLine($_.Exception.Message)

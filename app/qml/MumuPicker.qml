@@ -8,7 +8,13 @@ ColumnLayout {
     required property Theme theme
     required property var toolbox
     readonly property var devices: picker.toolbox.deviceInfo
+    readonly property bool locationMissing: !!devices.locationMissing
+    property bool locationHelpOpen: false
     spacing: 8
+    onLocationMissingChanged: {
+        if (locationMissing)
+            locationHelpOpen = true
+    }
 
     FolderDialog {
         id: installationPicker
@@ -17,6 +23,7 @@ ColumnLayout {
     }
 
     RowLayout {
+        objectName: "mumuDiscoveryControls"
         Layout.fillWidth: true
         spacing: 7
         ActionButton {
@@ -35,6 +42,24 @@ ColumnLayout {
             appearance: "link"
             onClicked: installationPicker.open()
         }
+        Item { Layout.fillWidth: true }
+        ActionButton {
+            id: locationHelp
+            objectName: "mumuLocationHelpButton"
+            theme: picker.theme
+            text: "找不到 MuMu 位置？"
+            appearance: "link"
+            implicitHeight: 30
+            Accessible.description: picker.locationHelpOpen ? "已展开手动查找方法" : "展开手动查找方法"
+            contentItem: UiText {
+                theme: picker.theme
+                text: locationHelp.text
+                color: locationHelp.foreground
+                font.pixelSize: 12
+                verticalAlignment: Text.AlignVCenter
+            }
+            onClicked: picker.locationHelpOpen = !picker.locationHelpOpen
+        }
     }
     UiText {
         theme: picker.theme
@@ -52,6 +77,27 @@ ColumnLayout {
         wrapMode: Text.Wrap
         Layout.fillWidth: true
         Accessible.role: Accessible.AlertMessage
+    }
+    Rectangle {
+        objectName: "mumuLocationHelp"
+        visible: picker.locationHelpOpen
+        Layout.fillWidth: true
+        implicitHeight: helpSteps.implicitHeight + 18
+        radius: 8
+        color: picker.theme.canvas
+        border.color: picker.theme.line
+
+        UiText {
+            id: helpSteps
+            theme: picker.theme
+            anchors.fill: parent
+            anchors.margins: 9
+            text: "1. 在 Windows 开始菜单搜索 MuMu，右键点「打开文件位置」。如果打开的是快捷方式文件夹，对 MuMu 快捷方式再点一次「打开文件所在的位置」。\n"
+                + "2. 复制资源管理器地址栏里的路径。回到工具箱点「选择安装目录」，在文件夹选择窗口的地址栏粘贴路径，进入后点「选择文件夹」。"
+            font.pixelSize: 12
+            color: theme.muted
+            wrapMode: Text.Wrap
+        }
     }
     ComboBox {
         id: deviceCombo
@@ -140,6 +186,10 @@ ColumnLayout {
             bottomMargin: 8
             padding: 4
             implicitHeight: Math.min(popupList.implicitHeight + topPadding + bottomPadding, 310)
+            enter: picker.theme.refined && picker.theme.animations ? revealOptions : null
+            property Transition revealOptions: Transition {
+                NumberAnimation { property: "opacity"; from: 0.55; to: 1; duration: 150; easing.type: Easing.OutCubic }
+            }
             background: Rectangle {
                 objectName: "mumuPopupFrame"
                 radius: 12

@@ -35,7 +35,16 @@ CheckBox {
             height: 15
             name: "check"
             color: toggle.theme.accentInk
-            visible: toggle.checked
+            opacity: toggle.checked ? 1 : 0
+            scale: toggle.theme.expressive && !toggle.checked ? 0.70 : 1
+            Behavior on opacity {
+                enabled: toggle.theme.refined && toggle.theme.animations
+                NumberAnimation { duration: 115; easing.type: Easing.OutCubic }
+            }
+            Behavior on scale {
+                enabled: toggle.theme.expressive && toggle.theme.animations
+                NumberAnimation { duration: 145; easing.type: Easing.OutCubic }
+            }
         }
     }
 

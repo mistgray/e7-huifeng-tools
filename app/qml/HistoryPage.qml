@@ -7,6 +7,7 @@ Item {
     required property Theme theme
     required property var toolbox
     required property real viewportHeight
+    property bool showGuideExample: false
     readonly property var info: toolbox.historyInfo
     readonly property var totals: info.summary
     readonly property var recent: info.overview.recent
@@ -138,11 +139,52 @@ Item {
                     }
                     UiText {
                         theme: page.theme
+                        objectName: "historyEmptyHint"
                         text: "还没有刷取记录。"
-                        visible: !page.toolbox.history.length && !page.info.error
+                        visible: !page.showGuideExample && !page.toolbox.history.length && !page.info.error
                         color: theme.muted
                         Layout.leftMargin: 4
                         font.pixelSize: 12
+                    }
+
+                    Rectangle {
+                        objectName: "historyGuideExample"
+                        visible: page.showGuideExample
+                        Layout.fillWidth: true
+                        implicitHeight: exampleContent.implicitHeight + 18
+                        radius: 9
+                        color: page.theme.surface
+                        border.color: page.theme.line
+
+                        ColumnLayout {
+                            id: exampleContent
+                            anchors.fill: parent
+                            anchors.margins: 9
+                            spacing: 4
+                            RowLayout {
+                                Layout.fillWidth: true
+                                UiText {
+                                    theme: page.theme
+                                    text: "100 刷"
+                                    font.weight: Font.DemiBold
+                                    Layout.fillWidth: true
+                                }
+                                UiText {
+                                    theme: page.theme
+                                    text: "示例记录"
+                                    color: theme.accent
+                                    font.pixelSize: 12
+                                }
+                            }
+                            UiText {
+                                theme: page.theme
+                                text: "书签 4 抽 · 奖牌 1 抽"
+                                color: theme.muted
+                                font.pixelSize: 12
+                                Layout.fillWidth: true
+                                wrapMode: Text.Wrap
+                            }
+                        }
                     }
 
                     ListView {
@@ -218,7 +260,15 @@ Item {
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: 4
+                                    LuckBadge {
+                                        visible: page.theme.mixedVisuals && row.rated
+                                        theme: page.theme
+                                        rating: row.rating
+                                        compact: true
+                                        sweepEnabled: false
+                                    }
                                     UiText {
+                                        visible: !page.theme.mixedVisuals || !row.rated
                                         theme: page.theme
                                         text: row.rated ? row.rating.tier + " " + row.rating.percentile
                                             : "样本过少"
@@ -226,6 +276,10 @@ Item {
                                         font.pixelSize: 11
                                         Layout.fillWidth: true
                                         elide: Text.ElideRight
+                                    }
+                                    Item {
+                                        visible: page.theme.mixedVisuals && row.rated
+                                        Layout.fillWidth: true
                                     }
                                     UiText {
                                         theme: page.theme

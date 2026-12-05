@@ -48,7 +48,7 @@ ColumnLayout {
                 onClicked: page.openTool("shop")
                 Behavior on highlight {
                     enabled: page.theme.animations
-                    NumberAnimation { duration: 85; easing.type: Easing.OutCubic }
+                    NumberAnimation { duration: hero.down ? 85 : page.theme.refined ? 145 : 85; easing.type: Easing.OutCubic }
                 }
 
                 contentItem: Rectangle {
@@ -58,10 +58,10 @@ ColumnLayout {
                     border.color: hero.visualFocus ? page.theme.accent
                         : Qt.tint(page.theme.line, Qt.alpha(page.theme.accent, 0.55 * hero.highlight))
                     clip: true
-                    scale: page.theme.animations && hero.down ? 0.986 : 1
+                    scale: page.theme.animations && hero.down ? (page.theme.refined ? 0.992 : 0.986) : 1
                     Behavior on scale {
                         enabled: page.theme.animations
-                        NumberAnimation { duration: hero.down ? 75 : 100; easing.type: Easing.OutCubic }
+                        NumberAnimation { duration: hero.down ? 75 : page.theme.expressive ? 175 : 100; easing.type: Easing.OutCubic }
                     }
                     gradient: Gradient {
                         orientation: Gradient.Horizontal
@@ -75,6 +75,17 @@ ColumnLayout {
                         }
                     }
 
+                    AccentGlow {
+                        anchors.fill: parent
+                        theme: page.theme
+                        tone: page.theme.accent
+                        strength: .74 + .40 * hero.highlight
+                        cornerRadius: parent.radius
+                        lightX: .93
+                        lightY: .09
+                        contours: true
+                    }
+
                     Item {
                         id: illustration
                         anchors.right: parent.right
@@ -84,6 +95,10 @@ ColumnLayout {
                         height: 152
                         visible: hero.width >= 404
                         Accessible.ignored: true
+                        transform: Translate {
+                            x: page.theme.expressive && page.theme.animations ? -9 * hero.highlight : 0
+                            y: page.theme.expressive && page.theme.animations ? -5 * hero.highlight : 0
+                        }
 
                         Rectangle {
                             width: 126
@@ -187,6 +202,7 @@ ColumnLayout {
                             Layout.fillWidth: true
                         }
                         Rectangle {
+                            objectName: "homeShopLaunch"
                             implicitWidth: shopCallToAction.implicitWidth + 26
                             implicitHeight: 42
                             Layout.topMargin: 9
@@ -263,6 +279,7 @@ ColumnLayout {
         }
 
         Rectangle {
+            id: recentCard
             objectName: "latestRunCard"
             Layout.fillWidth: true
             Layout.fillHeight: true
@@ -272,6 +289,15 @@ ColumnLayout {
             radius: 15
             color: page.theme.surface
             border.color: page.theme.line
+
+            AccentGlow {
+                anchors.fill: parent
+                theme: page.theme
+                tone: page.latestRating && page.latestRating.rated ? page.latestRating.color : page.theme.accent
+                strength: !page.theme.mixedVisuals && page.latestRating && page.latestRating.rated ? .78 : 0
+                cornerRadius: recentCard.radius
+                lightY: .2
+            }
 
             ColumnLayout {
                 id: latestContent
@@ -324,6 +350,7 @@ ColumnLayout {
                     LuckBadge {
                         theme: page.theme
                         rating: page.latestRating
+                        prominent: true
                     }
                 }
                 UiText {

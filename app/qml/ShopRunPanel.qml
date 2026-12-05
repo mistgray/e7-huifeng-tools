@@ -38,6 +38,15 @@ ColumnLayout {
                 GradientStop { position: 1; color: panel.theme.heroEnd }
             }
 
+            AccentGlow {
+                anchors.fill: parent
+                theme: panel.theme
+                tone: panel.theme.accent
+                strength: .85
+                cornerRadius: parent.radius
+                contours: true
+            }
+
             ColumnLayout {
                 id: progressContent
                 anchors.fill: parent
@@ -143,7 +152,7 @@ ColumnLayout {
                         color: panel.theme.accent
                         Behavior on width {
                             enabled: panel.motion
-                            NumberAnimation { duration: 210; easing.type: Easing.OutCubic }
+                            NumberAnimation { duration: panel.theme.expressive ? 330 : panel.theme.refined ? 175 : 210; easing.type: Easing.OutCubic }
                         }
                     }
                 }

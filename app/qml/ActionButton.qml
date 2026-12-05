@@ -30,16 +30,17 @@ Button {
         : pressing && selected ? Qt.tint(theme.wash, Qt.alpha(theme.accent, 0.14))
         : pressing || selected ? theme.wash : theme.raised
     property real feedbackOpacity: hovering || pressing ? 1 : 0
-    property real feedbackScale: theme.animations && pressing ? 0.975 : 1
-    property real feedbackOffset: !theme.animations ? 0 : pressing ? 1 : hovering && primary ? -1 : 0
+    property real feedbackScale: theme.animations && pressing ? (theme.refined ? 0.982 : 0.975) : 1
+    property real feedbackOffset: !theme.animations ? 0 : pressing ? 1
+        : hovering && (primary || (theme.expressive && appearance === "row")) ? -1 : 0
 
     Behavior on feedbackOpacity {
         enabled: control.theme.animations
-        NumberAnimation { duration: 75; easing.type: Easing.OutCubic }
+        NumberAnimation { duration: control.theme.refined && !control.pressing ? 110 : 75; easing.type: Easing.OutCubic }
     }
     Behavior on feedbackScale {
         enabled: control.theme.animations
-        NumberAnimation { duration: control.pressing ? 72 : 105; easing.type: Easing.OutCubic }
+        NumberAnimation { duration: control.pressing ? 72 : control.theme.expressive ? 145 : 105; easing.type: Easing.OutCubic }
     }
     Behavior on feedbackOffset {
         enabled: control.theme.animations
@@ -94,6 +95,10 @@ Button {
             color: control.foreground
             visible: name.length > 0
             Layout.alignment: Qt.AlignVCenter
+            transform: Translate {
+                x: control.theme.expressive && control.theme.animations && control.hovering && !control.pressing ? 2 : 0
+                Behavior on x { NumberAnimation { duration: 135; easing.type: Easing.OutCubic } }
+            }
         }
     }
 
@@ -116,13 +121,31 @@ Button {
             color: control.interactiveFill
             opacity: control.feedbackOpacity
         }
+        Rectangle {
+            visible: control.theme.expressive && (control.primary || control.appearance === "row")
+            anchors.fill: parent
+            anchors.margins: 1
+            radius: parent.radius - 1
+            color: "transparent"
+            border.color: Qt.alpha(control.primary ? control.theme.accentInk : control.theme.accent, 0.28)
+            opacity: control.pressing ? 0 : control.feedbackOpacity
+        }
     }
     Rectangle {
         height: 2
         anchors.bottom: parent.bottom
-        anchors.left: parent.left
-        anchors.right: parent.right
+        anchors.horizontalCenter: parent.horizontalCenter
+        width: control.theme.refined && !control.selected ? parent.width * 0.4 : parent.width
+        opacity: control.selected ? 1 : 0
         color: control.theme.accent
-        visible: control.navigation && control.selected
+        visible: control.navigation
+        Behavior on width {
+            enabled: control.theme.refined && control.theme.animations
+            NumberAnimation { duration: 160; easing.type: Easing.OutCubic }
+        }
+        Behavior on opacity {
+            enabled: control.theme.refined && control.theme.animations
+            NumberAnimation { duration: 115 }
+        }
     }
 }

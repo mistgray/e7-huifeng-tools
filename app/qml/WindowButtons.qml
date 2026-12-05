@@ -39,7 +39,7 @@ Row {
                 scale: controls.theme.animations && button.down ? 0.94 : 1
                 Behavior on scale {
                     enabled: controls.theme.animations
-                    NumberAnimation { duration: 85; easing.type: Easing.OutCubic }
+                    NumberAnimation { duration: controls.theme.refined && !button.down ? 130 : 85; easing.type: Easing.OutCubic }
                 }
             }
             background: Rectangle {
@@ -56,7 +56,7 @@ Row {
                     opacity: button.hovered || button.down ? 1 : 0
                     Behavior on opacity {
                         enabled: controls.theme.animations
-                        NumberAnimation { duration: 75; easing.type: Easing.OutCubic }
+                        NumberAnimation { duration: controls.theme.refined && !button.down ? 115 : 75; easing.type: Easing.OutCubic }
                     }
                 }
             }

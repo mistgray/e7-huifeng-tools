@@ -5,30 +5,64 @@ Rectangle {
     id: badge
     required property Theme theme
     required property var rating
+    property bool prominent: false
+    property bool compact: false
+    property bool sweepEnabled: true
     readonly property bool rated: !!rating && rating.rated === true
+    readonly property string tier: rated ? rating.tier : ""
     readonly property color tierColor: rated ? rating.color : theme.muted
-    implicitWidth: badgeContent.implicitWidth + 18
-    implicitHeight: 27
+    readonly property bool layered: theme.layeredGlow || theme.mixedVisuals
+    readonly property real tintStrength: !theme.glow ? .15 : theme.dark ? .20 : theme.mixedVisuals ? .09 : .13
+    implicitWidth: badgeContent.implicitWidth + (compact ? 14 : 18)
+    implicitHeight: compact ? 20 : 27
     radius: height / 2
-    color: rated ? Qt.tint(theme.wash, Qt.alpha(tierColor, 0.15)) : theme.raised
+    color: rated ? Qt.tint(theme.glow ? theme.surface : theme.wash,
+        Qt.alpha(tierColor, tintStrength)) : theme.raised
+    border.width: rated && theme.glow ? 1 : 0
+    border.color: tierEffect.edgeColor(layered ? .58 : .33)
+
+    function replayGlint() {
+        tierEffect.replaySweep()
+    }
+
+    AccentGlow {
+        anchors.fill: parent
+        anchors.margins: badge.border.width
+        theme: badge.theme
+        tone: badge.tierColor
+        strength: badge.rated && badge.prominent && badge.layered
+            ? (!badge.theme.dark && badge.theme.mixedVisuals ? .54 : .75) : 0
+        cornerRadius: badge.radius - badge.border.width
+        layered: badge.layered
+    }
+
+    LuckTierEffect {
+        id: tierEffect
+        objectName: "luckTierEffect"
+        anchors.fill: parent
+        anchors.margins: badge.border.width
+        theme: badge.theme
+        tier: badge.tier
+        tone: badge.tierColor
+        sweepEnabled: badge.sweepEnabled
+        cornerRadius: badge.radius - badge.border.width
+    }
 
     RowLayout {
         id: badgeContent
         anchors.centerIn: parent
         spacing: 5
-        Rectangle {
+        LuckTierDot {
             visible: badge.rated
-            implicitWidth: 6
-            implicitHeight: 6
-            radius: 3
-            color: badge.tierColor
+            effect: tierEffect
         }
         UiText {
             theme: badge.theme
-            text: badge.rated ? badge.rating.tier + " · " + badge.rating.percentile : "样本过少"
-            font.pixelSize: 12
+            text: badge.rated ? badge.tier + " · " + badge.rating.percentile : "样本过少"
+            font.pixelSize: badge.compact ? 11 : 12
             font.weight: badge.rated ? Font.DemiBold : Font.Normal
-            color: badge.rated ? theme.ink : theme.muted
+            color: badge.rated && theme.glow ? Qt.tint(theme.ink, Qt.alpha(badge.tierColor, .38))
+                : badge.rated ? theme.ink : theme.muted
         }
     }
 }

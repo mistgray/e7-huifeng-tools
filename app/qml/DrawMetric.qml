@@ -16,6 +16,8 @@ ColumnLayout {
         ? (100 * Number(amount) / refreshes).toLocaleString(Qt.locale("zh_CN"), "f", 2) + "%"
         : "—"
     property var previousAmount
+    property real rewardAccent: 0
+    readonly property color rewardColor: currency === "medal" ? theme.logMedal : theme.logBookmark
 
     Layout.maximumWidth: Number.POSITIVE_INFINITY
     spacing: 4
@@ -29,6 +31,7 @@ ColumnLayout {
         if (!animateGains) {
             gain.stop()
             number.scale = 1
+            rewardAccent = 0
         }
     }
     Component.onCompleted: previousAmount = amount
@@ -36,7 +39,32 @@ ColumnLayout {
     RowLayout {
         Layout.fillWidth: true
         spacing: 8
-        CurrencyIcon { name: metric.currency; size: metric.iconSize }
+        CurrencyIcon {
+            name: metric.currency; size: metric.iconSize
+            scale: 1 + .09 * metric.rewardAccent
+            AccentGlow {
+                anchors.centerIn: parent
+                z: -1
+                width: metric.iconSize * 1.72
+                height: width
+                theme: metric.theme
+                tone: metric.rewardColor
+                strength: metric.rewardAccent * 1.25
+                cornerRadius: width / 2
+                lightX: .5
+                lightY: .5
+            }
+            Rectangle {
+                anchors.centerIn: parent
+                width: metric.iconSize * (1.05 + .18 * (1 - metric.rewardAccent))
+                height: width
+                radius: width / 2
+                color: "transparent"
+                border.color: metric.rewardColor
+                opacity: .45 * metric.rewardAccent
+                visible: metric.theme.expressive
+            }
+        }
         ColumnLayout {
             Layout.fillWidth: true
             spacing: 0
@@ -57,6 +85,7 @@ ColumnLayout {
                         : Number(metric.amount).toLocaleString(Qt.locale("zh_CN"), "f",
                             Number.isInteger(metric.amount) ? 0 : 2)
                     transformOrigin: Item.BottomLeft
+                    color: Qt.tint(theme.ink, Qt.alpha(metric.rewardColor, .68 * metric.rewardAccent))
                     font.family: "Segoe UI"
                     font.pixelSize: metric.numberSize
                     font.weight: Font.DemiBold
@@ -86,7 +115,22 @@ ColumnLayout {
 
     SequentialAnimation {
         id: gain
-        NumberAnimation { target: number; property: "scale"; to: 1.14; duration: 105; easing.type: Easing.OutCubic }
-        NumberAnimation { target: number; property: "scale"; to: 1; duration: 230; easing.type: Easing.OutCubic }
+        ParallelAnimation {
+            NumberAnimation {
+                target: number; property: "scale"; to: metric.theme.expressive ? 1.17 : metric.theme.refined ? 1.09 : 1.14
+                duration: 105; easing.type: Easing.OutCubic
+            }
+            NumberAnimation {
+                target: metric; property: "rewardAccent"; to: metric.theme.expressive ? 1 : 0
+                duration: 105; easing.type: Easing.OutCubic
+            }
+        }
+        ParallelAnimation {
+            NumberAnimation { target: number; property: "scale"; to: 1; duration: 230; easing.type: Easing.OutCubic }
+            NumberAnimation {
+                target: metric; property: "rewardAccent"; to: 0; duration: metric.theme.expressive ? 330 : 0
+                easing.type: Easing.OutCubic
+            }
+        }
     }
 }

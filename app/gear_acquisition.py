@@ -7,8 +7,11 @@ from PySide6.QtCore import QThread, Signal
 
 from bot.bot import BotStopped
 from bot.fribbels import GearExportPending, GearExportUnavailable, GearScanStage, scan_equipment
+from bot.fribbels_environment import inspect_environment
+from bot.fribbels_installers import inspect_cached_installers
 from bot.gear_scan import GearScanError
 from bot.mumu import MuMuError
+from bot.process import ProcessCancelled
 from bot.title import ResourcePatchUnavailable
 
 from .bookmarks import acquire_device_task_lock
@@ -21,6 +24,26 @@ STEPS = {
     GearScanStage.OPENING_EQUIPMENT: "正在进入全部装备页",
     GearScanStage.SAVING: "正在等待解析并保存",
 }
+
+
+class FribbelsEnvironmentCheck(QThread):
+    def __init__(self, executable, installer_cache, parent=None):
+        super().__init__(parent)
+        self.executable = executable
+        self.installer_cache = installer_cache
+        self.stop_event = Event()
+        self.result = {}
+        self.cached_installers = None
+
+    def run(self):
+        try:
+            self.result = inspect_environment(self.executable, self.stop_event)
+            self.cached_installers = inspect_cached_installers(self.installer_cache, self.stop_event)
+        except ProcessCancelled:
+            return
+        except Exception:
+            logging.exception("Fribbels 环境检查失败")
+            self.result = {"error": "环境检查未完成，请重试或查看控制台。"}
 
 
 class GearScanWorker(QThread):

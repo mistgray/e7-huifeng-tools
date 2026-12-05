@@ -8,6 +8,14 @@ from unittest.mock import Mock, patch
 from PySide6.QtCore import QCoreApplication, QUrl
 
 from app.controller import DEMO_STEPS, MAX_REFRESH_COUNT, DemoController
+from bot.fribbels_environment import COMPONENTS
+from bot.fribbels_deploy import managed_fribbels
+
+
+def ready_environment(executable):
+    return {"checkedExecutable": str(executable), "items": [
+        {"name": name, "state": "ready", "status": "就绪", "detail": ""} for name in COMPONENTS
+    ]}
 
 
 class DemoControllerTests(unittest.TestCase):
@@ -92,6 +100,8 @@ class DemoControllerTests(unittest.TestCase):
         controller._fribbels = str(executable)
         controller._device_index = 0
         controller._device_path = str(self.path.parent)
+        controller._fribbels_environment = ready_environment(executable)
+        controller._fribbels_verified = True
         with patch("app.controller.GearScanWorker") as worker_type:
             worker = worker_type.return_value
             worker.result = {"outcome": "failed"}
@@ -182,6 +192,116 @@ class DemoControllerTests(unittest.TestCase):
         self.assertEqual(restarted.deviceInfo["selected"], 2)
         self.assertEqual(restarted.deviceInfo["choices"], devices)
         self.assertEqual(Path(restarted.gearSettings["executable"]), executable)
+
+    def test_environment_check_can_use_detected_fribbels_without_installing_anything(self):
+        executable = self.path.with_name("FribbelsE7Optimizer.exe")
+        executable.touch()
+        checks = [{"name": "Fribbels", "state": "ready", "status": "已找到", "detail": ""}]
+        with patch("app.controller.FribbelsEnvironmentCheck") as check_type:
+            self.controller.checkFribbelsEnvironment()
+            self.assertTrue(self.controller.fribbelsEnvironment["checking"])
+            check_type.return_value.result = {"items": checks, "checkedExecutable": str(executable)}
+            check_type.return_value.cached_installers = {"Npcap": "npcap-1.90.exe"}
+            check_type.return_value.stop_event.is_set.return_value = False
+            self.controller._fribbels_environment_ready()
+        self.assertFalse(self.controller.fribbelsEnvironment["checking"])
+        self.assertEqual(self.controller.fribbelsInstallers.state["components"]["Npcap"]["phase"], "ready")
+        self.assertEqual(self.controller.gearSettings["executable"], "")
+        self.controller.useDetectedFribbels()
+        self.assertEqual(self.controller.fribbelsEnvironment["items"], checks)
+        self.assertEqual(Path(self.controller.gearSettings["executable"]), executable)
+
+    def test_managed_path_is_filled_and_saved_snapshot_only_opens_gate_after_recheck(self):
+        program = managed_fribbels(self.path.parent / "data")
+        program.parent.mkdir(parents=True)
+        program.touch()
+        with patch.object(self.controller, "checkFribbelsEnvironment"):
+            self.controller._fribbels_installation_finished("Fribbels", str(program), False)
+        self.assertEqual(Path(self.controller.gearSettings["executable"]), program)
+        self.assertTrue(json.loads(self.path.read_text(encoding="utf-8"))["fribbels_managed"])
+        with patch("app.controller.FribbelsEnvironmentCheck") as worker:
+            worker.return_value.result = ready_environment(program)
+            worker.return_value.cached_installers = None
+            worker.return_value.stop_event.is_set.return_value = False
+            self.controller.checkFribbelsEnvironment()
+            self.controller._fribbels_environment_ready()
+            self.assertTrue(self.controller.fribbelsEnvironment["ready"])
+            reopened = DemoController(self.path)
+            reopened._device_path = str(self.path.parent)
+            reopened._device_index = 0
+            self.assertEqual(len(reopened.fribbelsEnvironment["items"]), 4)
+            self.assertFalse(reopened.startGearScan())
+            reopened.checkFribbelsEnvironment()
+            self.assertFalse(reopened.startGearScan())
+            reopened._fribbels_environment_ready()
+        with patch.object(reopened, "_run_gear_worker", return_value=True), patch("app.controller.GearScanWorker"):
+            self.assertTrue(reopened.startGearScan())
+            reopened._fribbels_environment["items"][-1]["state"] = "warning"
+            self.assertFalse(reopened.startGearScan())
+
+    def test_default_fribbels_lookup_keeps_external_path_until_managed_install_is_complete(self):
+        external = self.path.with_name("FribbelsE7Optimizer.exe")
+        external.touch()
+        self.controller.chooseFribbels(QUrl.fromLocalFile(str(external)))
+        program = managed_fribbels(self.path.parent / "data")
+        program.parent.mkdir(parents=True)
+        program.touch()
+        with patch.object(self.controller, "checkFribbelsEnvironment") as check:
+            self.assertFalse(self.controller.findManagedFribbels())
+            self.assertEqual(Path(self.controller.gearSettings["executable"]), external)
+            for name in ("resources/app.asar", "data/jar/backend.jar", "data/py/scanner.py"):
+                file = program.parent / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.touch()
+            self.assertTrue(self.controller.findManagedFribbels())
+        check.assert_called_once()
+        self.assertEqual(Path(self.controller.gearSettings["executable"]), program)
+        self.assertTrue(json.loads(self.path.read_text(encoding="utf-8"))["fribbels_managed"])
+
+    def test_required_restart_blocks_ready_probes_until_next_windows_boot(self):
+        controller = self.controller
+        executable = self.path.with_name("FribbelsE7Optimizer.exe")
+        executable.touch()
+        controller.chooseFribbels(QUrl.fromLocalFile(str(executable)))
+        with patch("app.controller.windows_boot_time", return_value=10000), patch.object(controller, "checkFribbelsEnvironment"):
+            controller._fribbels_installation_finished("Java", "", True)
+            controller._fribbels_environment = ready_environment(executable)
+            controller._fribbels_verified = True
+            self.assertTrue(controller.fribbelsEnvironment["restartRequired"])
+            self.assertFalse(controller.fribbelsEnvironment["ready"])
+        with patch("app.controller.windows_boot_time", return_value=10100), patch("app.controller.FribbelsEnvironmentCheck") as worker:
+            reopened = DemoController(self.path)
+            self.assertFalse(reopened.fribbelsEnvironment["ready"])
+            worker.return_value.result = ready_environment(executable)
+            worker.return_value.cached_installers = None
+            worker.return_value.stop_event.is_set.return_value = False
+            reopened.checkFribbelsEnvironment()
+            reopened._fribbels_environment_ready()
+            self.assertTrue(reopened.fribbelsEnvironment["ready"])
+            self.assertIsNone(json.loads(self.path.read_text(encoding="utf-8"))["fribbels_restart_boot"])
+
+    def test_batch_download_uses_only_confirmed_environment_gaps(self):
+        self.controller._fribbels_environment = {"items": [
+            {"name": "Fribbels", "state": "ready"},
+            {"name": "Java", "state": "warning", "needsDownload": True},
+            {"name": "Npcap", "state": "warning", "needsDownload": False},
+        ]}
+        with patch.object(self.controller.fribbelsInstallers, "download_many") as batch:
+            self.controller.downloadMissingFribbelsInstallers()
+        batch.assert_called_once_with(["Java"])
+
+    def test_batch_installations_save_restart_and_defer_one_recheck_until_queue_finishes(self):
+        controller = self.controller
+        installers = controller.fribbelsInstallers
+        installers._batch = {"phase": "working"}
+        with patch("app.controller.windows_boot_time", return_value=10000), patch.object(controller, "checkFribbelsEnvironment") as check:
+            installers.installed.emit("Java", "", True)
+            installers.installed.emit("Python", "", False)
+            check.assert_not_called()
+            self.assertTrue(controller.fribbelsEnvironment["restartRequired"])
+            installers._batch = {"phase": "done"}
+            installers.changed.emit()
+            check.assert_called_once()
 
     def test_device_refresh_failure_keeps_default_and_removed_instance_is_unset(self):
         directory = str(self.path.parent)

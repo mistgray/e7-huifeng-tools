@@ -11,10 +11,21 @@ ColumnLayout {
     readonly property var selected: page.equipment.selection
     readonly property bool hasFile: page.selected.path.length > 0
     readonly property bool scanning: page.toolbox.busy && page.toolbox.run.mode === "equipment"
+    readonly property bool confirmingSelection: page.hasFile && selectionFeedback.running
     spacing: 19
 
     function focusFirst() {
         chooseButton.forceActiveFocus(Qt.TabFocusReason)
+    }
+
+    Timer {
+        id: selectionFeedback
+        interval: 1600
+    }
+
+    Connections {
+        target: page.equipment
+        function onSelectionSucceeded() { selectionFeedback.restart() }
     }
 
     PageHeading {
@@ -30,16 +41,36 @@ ColumnLayout {
         title: "选择 Fribbels 装备导出"
         fileMode: FileDialog.OpenFile
         currentFolder: page.equipment.folder
-        nameFilters: ["装备导出 (*.txt *.json)", "所有文件 (*)"]
-        onAccepted: page.equipment.chooseFile(chooser.selectedFile)
+        nameFilters: ["装备导出和快捷方式 (*.txt *.json *.lnk)", "所有文件 (*)"]
+        onAccepted: {
+            const folder = page.equipment.chooseFile(chooser.selectedFile)
+            if (folder.toString().length)
+                Qt.callLater(() => {
+                    chooser.currentFolder = folder
+                    chooser.open()
+                })
+        }
     }
 
     Rectangle {
+        objectName: "gearFileCard"
         Layout.fillWidth: true
         implicitHeight: fileContent.implicitHeight + 36
         color: page.theme.surface
         border.color: page.theme.line
         radius: 14
+
+        Rectangle {
+            anchors.fill: parent
+            radius: parent.radius
+            color: "transparent"
+            border.color: page.theme.success
+            opacity: page.confirmingSelection ? (page.theme.expressive ? 0.81 : 0.65) : 0
+            Behavior on opacity {
+                enabled: page.theme.animations
+                NumberAnimation { duration: page.confirmingSelection ? 170 : 300; easing.type: Easing.OutCubic }
+            }
+        }
 
         ColumnLayout {
             id: fileContent
@@ -55,18 +86,40 @@ ColumnLayout {
                     implicitHeight: 43
                     radius: 10
                     color: page.theme.wash
-                    Icon { anchors.centerIn: parent; name: "file"; color: page.theme.accent }
+                    Icon {
+                        anchors.centerIn: parent
+                        name: page.confirmingSelection ? "check" : "file"
+                        color: page.confirmingSelection ? page.theme.success : page.theme.accent
+                        scale: page.theme.expressive && page.confirmingSelection ? 1.14 : 1
+                        Behavior on scale {
+                            enabled: page.theme.animations
+                            NumberAnimation { duration: 185; easing.type: Easing.OutCubic }
+                        }
+                    }
                 }
                 ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 3
-                    UiText {
-                        objectName: "gearFileName"
-                        theme: page.theme
-                        text: page.hasFile ? page.selected.name : "装备文件"
-                        font.weight: Font.DemiBold
+                    RowLayout {
                         Layout.fillWidth: true
-                        elide: Text.ElideMiddle
+                        spacing: 9
+                        UiText {
+                            objectName: "gearFileName"
+                            theme: page.theme
+                            text: page.hasFile ? page.selected.name : "装备文件"
+                            font.weight: Font.DemiBold
+                            Layout.fillWidth: true
+                            elide: Text.ElideMiddle
+                        }
+                        UiText {
+                            objectName: "gearSelectionSuccess"
+                            theme: page.theme
+                            text: "已选中"
+                            color: theme.success
+                            visible: page.confirmingSelection
+                            font.pixelSize: 12
+                            Accessible.role: Accessible.AlertMessage
+                        }
                     }
                     UiText {
                         objectName: "gearItemCount"
@@ -86,7 +139,10 @@ ColumnLayout {
                     appearance: page.hasFile ? "secondary" : "primary"
                     text: page.hasFile ? "重新选择" : "选择装备文件"
                     enabled: !page.scanning
-                    onClicked: chooser.open()
+                    onClicked: {
+                        chooser.currentFolder = page.equipment.prepareGearFolder()
+                        chooser.open()
+                    }
                 }
             }
             UiText {

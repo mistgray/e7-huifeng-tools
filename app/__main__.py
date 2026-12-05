@@ -70,8 +70,8 @@ def present_window(window):
 def load_window(config_path, *, console=None):
     engine = QQmlApplicationEngine()
     controller = DemoController(config_path, engine, console=console)
-    equipment = EquipmentController(engine)
-    controller.gearExportReady.connect(equipment.chooseFile)
+    equipment = EquipmentController(engine, data_root=config_path.parent / "data")
+    controller.gearExportReady.connect(equipment.acceptExport)
     initial = {"toolbox": controller, "equipment": equipment}
     screen = QGuiApplication.primaryScreen()
     if screen is not None:
@@ -90,6 +90,7 @@ def load_window(config_path, *, console=None):
             except (AttributeError, OSError):
                 logging.warning("当前 Windows 环境无法启用运行小窗。", exc_info=True)
         window.show()
+        QTimer.singleShot(0, equipment, equipment.prepareGearFolder)
     return engine, controller
 
 
@@ -108,6 +109,7 @@ def main():
             return 1
         window = windows[0]
         QTimer.singleShot(0, window, lambda: present_window(window))
+        QTimer.singleShot(0, controller, controller.checkFribbelsEnvironment)
 
         def refresh_motion(state):
             if state == Qt.ApplicationState.ApplicationActive:

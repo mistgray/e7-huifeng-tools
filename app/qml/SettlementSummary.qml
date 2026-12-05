@@ -8,15 +8,31 @@ Rectangle {
     readonly property var evaluation: stats.evaluation || ({})
     readonly property var rating: evaluation.total
     readonly property bool rated: !!rating && rating.rated === true
-    readonly property color ratingColor: rated ? Qt.tint(theme.ink, Qt.alpha(rating.color, 0.62)) : theme.muted
     readonly property bool compact: width < 740
     readonly property int padding: compact ? 14 : 20
+    property real scoreReveal: 1
 
     objectName: "settlementSummary"
     implicitHeight: content.implicitHeight + 2 * padding
     radius: 16
     color: theme.surface
     border.color: theme.line
+
+    Component.onCompleted: {
+        if (theme.refined && theme.animations) {
+            scoreReveal = 0
+            scoreArrival.start()
+        }
+    }
+
+    SequentialAnimation {
+        id: scoreArrival
+        PauseAnimation { duration: panel.theme.expressive ? 100 : 40 }
+        NumberAnimation {
+            target: panel; property: "scoreReveal"; to: 1; duration: panel.theme.expressive ? 310 : 170
+            easing.type: Easing.OutCubic
+        }
+    }
 
     ColumnLayout {
         id: content
@@ -79,57 +95,14 @@ Rectangle {
                 }
             }
 
-            Item {
+            LuckSpotlight {
                 objectName: "settlementRatingPanel"
+                theme: panel.theme
+                rating: panel.rating
+                compact: panel.compact
+                revealProgress: panel.scoreReveal
                 Layout.preferredWidth: panel.compact ? 187 : 260
                 Layout.fillHeight: true
-                implicitHeight: scoreContent.implicitHeight + (panel.compact ? 24 : 32)
-
-                ColumnLayout {
-                    id: scoreContent
-                    anchors.top: parent.top
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.margins: panel.compact ? 12 : 16
-                    spacing: 4
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 6
-                        Item { Layout.fillWidth: true }
-                        Icon { name: "sparkle"; color: panel.theme.accent }
-                        UiText {
-                            theme: panel.theme
-                            text: "运势评价"
-                            color: theme.muted
-                            font.pixelSize: 13
-                            font.weight: Font.DemiBold
-                            Accessible.role: Accessible.Heading
-                        }
-                    }
-                    UiText {
-                        objectName: "settlementOverallRating"
-                        theme: panel.theme
-                        text: panel.rated ? panel.rating.tier : "样本过少"
-                        color: panel.ratingColor
-                        font.pixelSize: panel.compact ? 25 : 33
-                        font.weight: Font.DemiBold
-                        horizontalAlignment: Text.AlignRight
-                        Layout.fillWidth: true
-                    }
-                    UiText {
-                        theme: panel.theme
-                        objectName: "settlementPercentile"
-                        text: panel.rated ? panel.rating.percentile : panel.rating ? panel.rating.gate || "" : ""
-                        visible: text.length > 0
-                        color: panel.rated ? panel.ratingColor : theme.muted
-                        font.family: panel.rated ? "Segoe UI" : "Microsoft YaHei UI"
-                        font.pixelSize: panel.rated ? 20 : 12
-                        horizontalAlignment: Text.AlignRight
-                        wrapMode: Text.Wrap
-                        Layout.fillWidth: true
-                    }
-                }
             }
         }
 

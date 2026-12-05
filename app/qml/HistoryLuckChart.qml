@@ -9,10 +9,15 @@ Rectangle {
     property int plotHeight: 174
     property bool showSingle: true
     property bool showRecent: true
+    property bool showSeriesControls: true
     property int selected: -1
     readonly property color singleColor: theme.dark ? "#ffc67d" : "#98601e"
     readonly property color recentColor: theme.dark ? "#c4b4ff" : "#6146ac"
     readonly property bool hasRating: points.some(point => point.single.rated || point.recent.rated)
+    readonly property bool hasSuperMarkers: theme.mixedVisuals && points.length <= 30 && points.some(point =>
+        (showSingle && point.single.rated && theme.luckAccent(point.single.tier) === 2)
+        || (showRecent && point.recent.rated && theme.luckAccent(point.recent.tier) === 2))
+    property real markerBreath: 0
     implicitHeight: content.implicitHeight + 28
     radius: 15
     color: theme.surface
@@ -22,6 +27,52 @@ Rectangle {
 
     function describe(rating) {
         return rating.rated ? rating.tier + " " + rating.percentile : "样本过少"
+    }
+
+    SequentialAnimation {
+        running: chart.hasSuperMarkers && chart.theme.animations && chart.visible
+            && !!chart.Window.window && chart.Window.window.visible && chart.Window.window.visibility !== Window.Minimized
+        loops: Animation.Infinite
+        onStopped: chart.markerBreath = 0
+        NumberAnimation { target: chart; property: "markerBreath"; from: 0; to: 1; duration: 1800; easing.type: Easing.InOutSine }
+        NumberAnimation { target: chart; property: "markerBreath"; to: 0; duration: 2100; easing.type: Easing.InOutSine }
+    }
+
+    component TrendDot: Item {
+        id: dot
+        required property var rating
+        required property color seriesColor
+        required property bool highlighted
+        readonly property bool superTier: chart.theme.mixedVisuals && rating.rated && chart.theme.luckAccent(rating.tier) === 2
+        readonly property color tone: superTier ? rating.color : seriesColor
+        readonly property real breath: superTier ? chart.markerBreath : 0
+
+        AccentGlow {
+            objectName: "superLuckMarkerGlow"
+            visible: dot.superTier
+            anchors.centerIn: parent
+            width: 18
+            height: width
+            theme: chart.theme
+            tone: dot.tone
+            strength: chart.theme.dark ? 1.80 : 1.60
+            cornerRadius: width / 2
+            lightX: .5
+            lightY: .5
+            radiusScale: .41
+            opacity: .68 + .22 * dot.breath
+        }
+        Rectangle {
+            anchors.centerIn: parent
+            width: dot.superTier ? (dot.highlighted ? 8 : 6) : (dot.highlighted ? 7 : 4)
+            height: width
+            radius: width / 2
+            color: dot.tone
+            Behavior on width {
+                enabled: chart.theme.refined && chart.theme.animations
+                NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
+            }
+        }
     }
 
     ColumnLayout {
@@ -47,7 +98,7 @@ Rectangle {
                 text: "单局运势"
                 lineColor: chart.singleColor
                 dashed: true
-                visible: chart.hasRating
+                visible: chart.hasRating && chart.showSeriesControls
                 checked: chart.showSingle
                 onToggled: chart.showSingle = checked
             }
@@ -56,7 +107,7 @@ Rectangle {
                 theme: chart.theme
                 text: "近期运势"
                 lineColor: chart.recentColor
-                visible: chart.hasRating
+                visible: chart.hasRating && chart.showSeriesControls
                 checked: chart.showRecent
                 onToggled: chart.showRecent = checked
             }
@@ -80,6 +131,7 @@ Rectangle {
             readonly property int plotRight: Math.max(plotLeft + 1, width - 14)
             readonly property int plotTop: 11
             readonly property int plotBottom: height - 19
+            readonly property int dateLabelY: plotBottom + (chart.theme.mixedVisuals ? 11 : 4)
             Accessible.name: "单局与近期运势百分位走势"
 
             function xAt(index) {
@@ -161,7 +213,12 @@ Rectangle {
                         id: curve
                         required property var modelData
                         anchors.fill: parent
-                        visible: modelData.shown
+                        visible: modelData.shown || opacity > 0
+                        opacity: modelData.shown ? 1 : 0
+                        Behavior on opacity {
+                            enabled: chart.theme.refined && chart.theme.animations
+                            NumberAnimation { duration: chart.theme.expressive ? 250 : 135; easing.type: Easing.OutCubic }
+                        }
                         preferredRendererType: Shape.GeometryRenderer
                         ShapePath {
                             fillColor: "transparent"
@@ -184,23 +241,19 @@ Rectangle {
                     required property int index
                     required property var modelData
                     x: plot.xAt(index)
-                    Rectangle {
+                    TrendDot {
+                        rating: marker.modelData.single
+                        seriesColor: chart.singleColor
+                        highlighted: chart.selected === marker.index
                         visible: chart.showSingle && marker.modelData.single.rated
-                        width: chart.selected === marker.index ? 7 : 4
-                        height: width
-                        radius: width / 2
-                        x: -width / 2
-                        y: plot.yAt(marker.modelData.single.pct) - height / 2
-                        color: chart.singleColor
+                        y: plot.yAt(rating.pct)
                     }
-                    Rectangle {
+                    TrendDot {
+                        rating: marker.modelData.recent
+                        seriesColor: chart.recentColor
+                        highlighted: chart.selected === marker.index
                         visible: chart.showRecent && marker.modelData.recent.rated
-                        width: chart.selected === marker.index ? 7 : 4
-                        height: width
-                        radius: width / 2
-                        x: -width / 2
-                        y: plot.yAt(marker.modelData.recent.pct) - height / 2
-                        color: chart.recentColor
+                        y: plot.yAt(rating.pct)
                     }
                 }
             }
@@ -219,7 +272,7 @@ Rectangle {
             UiText {
                 theme: chart.theme
                 x: plot.plotLeft
-                y: plot.plotBottom + 4
+                y: plot.dateLabelY
                 text: chart.points.length ? chart.points[0].time : ""
                 color: theme.muted
                 font.pixelSize: 10
@@ -227,7 +280,7 @@ Rectangle {
             UiText {
                 theme: chart.theme
                 x: plot.plotRight - width
-                y: plot.plotBottom + 4
+                y: plot.dateLabelY
                 visible: chart.points.length > 1
                 text: chart.points.length ? chart.points[chart.points.length - 1].time : ""
                 color: theme.muted

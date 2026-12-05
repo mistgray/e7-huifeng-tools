@@ -22,28 +22,44 @@ ColumnLayout {
         color: theme.muted
         Accessible.role: Accessible.Heading
     }
-    RowLayout {
+    Item {
         Layout.fillWidth: true
-        spacing: 10
+        implicitHeight: scoreLine.implicitHeight
+        implicitWidth: scoreLine.implicitWidth
 
-        UiText {
+        AccentGlow {
+            anchors.fill: parent
             theme: score.theme
-            text: score.rated ? score.rating.tier : "样本过少"
-            font.pixelSize: score.scoreSize
-            font.weight: Font.DemiBold
-            color: score.scoreColor
+            tone: score.rated ? score.rating.color : score.theme.muted
+            strength: score.rated ? .75 : 0
+            lightX: .04
+            lightY: .5
+            cornerRadius: 8
         }
-        UiText {
-            theme: score.theme
-            text: score.rated ? score.rating.percentile : ""
-            visible: score.rated
-            font.family: "Segoe UI"
-            font.pixelSize: score.scoreSize + 3
-            font.weight: Font.DemiBold
-            color: score.scoreColor
-            Layout.alignment: Qt.AlignBaseline
+        RowLayout {
+            id: scoreLine
+            anchors.fill: parent
+            spacing: 10
+
+            UiText {
+                theme: score.theme
+                text: score.rated ? score.rating.tier : "样本过少"
+                font.pixelSize: score.scoreSize
+                font.weight: Font.DemiBold
+                color: score.scoreColor
+            }
+            UiText {
+                theme: score.theme
+                text: score.rated ? score.rating.percentile : ""
+                visible: score.rated
+                font.family: "Segoe UI"
+                font.pixelSize: score.theme.glow ? score.scoreSize - 4 : score.scoreSize + 3
+                font.weight: Font.DemiBold
+                color: score.scoreColor
+                Layout.alignment: Qt.AlignBaseline
+            }
+            Item { Layout.fillWidth: true }
         }
-        Item { Layout.fillWidth: true }
     }
     UiText {
         theme: score.theme

@@ -10,6 +10,7 @@ Item {
     property int displayedStart: 0
     property int displayedEnd: -1
     property bool displayedDark: false
+    property real frameAccent: 0
 
     implicitHeight: Math.max(viewportHeight, content.implicitHeight)
 
@@ -62,8 +63,22 @@ Item {
         }
     }
 
-    Component.onCompleted: renderLog()
+    Component.onCompleted: {
+        renderLog()
+        if (theme.refined && theme.animations) {
+            frameAccent = 1
+            frameArrival.start()
+        }
+    }
     onVisibleChanged: scheduleRender()
+    SequentialAnimation {
+        id: frameArrival
+        PauseAnimation { duration: page.theme.expressive ? 90 : 40 }
+        NumberAnimation {
+            target: page; property: "frameAccent"; to: 0
+            duration: page.theme.expressive ? 430 : 250; easing.type: Easing.OutCubic
+        }
+    }
     Connections {
         target: page.logs
         function onLogsChanged() { page.scheduleRender() }
@@ -136,12 +151,14 @@ Item {
         }
 
         Rectangle {
+            objectName: "consoleLogFrame"
             Layout.fillWidth: true
             Layout.fillHeight: true
             implicitHeight: 158
             radius: 15
             color: page.theme.surface
-            border.color: page.theme.line
+            border.color: Qt.tint(page.theme.line, Qt.alpha(page.theme.accent,
+                page.theme.animations ? (page.theme.expressive ? .68 : .38) * page.frameAccent : 0))
 
             Flickable {
                 id: logScroll

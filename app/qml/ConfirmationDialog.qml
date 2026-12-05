@@ -9,7 +9,9 @@ Dialog {
     required property int preferredWidth
     property alias body: bodyLayout.data
     readonly property var owner: parent ? parent.Window.window : null
+    readonly property Theme dialogTheme: theme.mixedEffects ? originalTheme : theme
     property rect workArea
+    property real detailReveal: 1
 
     parent: Overlay.overlay
     modal: true
@@ -21,13 +23,32 @@ Dialog {
     padding: 20
     closePolicy: Popup.CloseOnEscape
 
-    enter: theme.animations ? entrance : null
+    Theme {
+        id: originalTheme
+        dark: dialog.theme.dark
+        animations: dialog.theme.animations
+    }
+
+    enter: dialogTheme.animations ? entrance : null
     property Transition entrance: Transition {
-        NumberAnimation { property: "opacity"; from: 0.18; to: 1; duration: 245; easing.type: Easing.OutCubic }
         NumberAnimation {
-            property: "scale"; from: 0.91; to: 1; duration: 340
-            easing.type: Easing.OutBack; easing.overshoot: 0.9
+            property: "opacity"; from: dialog.dialogTheme.expressive ? 0.55 : dialog.dialogTheme.refined ? 0.7 : 0.18; to: 1
+            duration: dialog.dialogTheme.expressive ? 200 : dialog.dialogTheme.refined ? 150 : 245; easing.type: Easing.OutCubic
         }
+        NumberAnimation {
+            property: "scale"; from: dialog.dialogTheme.expressive ? 0.95 : dialog.dialogTheme.refined ? 0.98 : 0.91; to: 1
+            duration: dialog.dialogTheme.expressive ? 315 : dialog.dialogTheme.refined ? 180 : 340
+            easing.type: dialog.dialogTheme.refined ? Easing.OutCubic : Easing.OutBack; easing.overshoot: 0.9
+        }
+    }
+    exit: dialogTheme.animations && dialogTheme.refined ? departure : null
+    property Transition departure: Transition {
+        NumberAnimation { property: "opacity"; from: 1; to: 0; duration: dialog.dialogTheme.expressive ? 145 : 105 }
+    }
+    SequentialAnimation {
+        id: detailArrival
+        PauseAnimation { duration: 45 }
+        NumberAnimation { target: dialog; property: "detailReveal"; to: 1; duration: 215; easing.type: Easing.OutCubic }
     }
 
     function keepOnScreen() {
@@ -48,7 +69,13 @@ Dialog {
         owner.y += Math.round(visibleTop - top)
     }
 
-    onAboutToShow: keepOnScreen()
+    onAboutToShow: {
+        keepOnScreen()
+        detailArrival.stop()
+        detailReveal = dialogTheme.animations && dialogTheme.expressive ? 0 : 1
+        if (detailReveal === 0)
+            detailArrival.start()
+    }
 
     Connections {
         target: dialog.owner
@@ -60,8 +87,8 @@ Dialog {
 
     background: Rectangle {
         radius: 15
-        color: dialog.theme.surface
-        border.color: dialog.theme.line
+        color: dialog.dialogTheme.surface
+        border.color: dialog.dialogTheme.expressive ? dialog.dialogTheme.titlebarLine : dialog.dialogTheme.line
     }
 
     header: Item {
@@ -69,7 +96,7 @@ Dialog {
 
         UiText {
             id: titleLabel
-            theme: dialog.theme
+            theme: dialog.dialogTheme
             text: dialog.title
             anchors.left: parent.left
             anchors.leftMargin: 20
@@ -112,6 +139,8 @@ Dialog {
             id: bodyLayout
             width: viewport.availableWidth
             spacing: 10
+            opacity: 0.42 + 0.58 * dialog.detailReveal
+            transform: Translate { y: 6 * (1 - dialog.detailReveal) }
         }
     }
 }

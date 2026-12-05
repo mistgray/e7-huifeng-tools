@@ -10,16 +10,29 @@ from uuid import uuid4
 
 from PySide6.QtCore import QIODevice, QObject, Property, QRect, QSaveFile, QTimer, QUrl, Signal, Slot
 
+from bot.fribbels_deploy import complete_fribbels, managed_fribbels, windows_boot_time
+from bot.fribbels_environment import COMPONENTS, fribbels_program
 from bot.items import BOOKMARK_AMOUNT, BOOKMARK_PRICE, MEDAL_AMOUNT, MEDAL_PRICE
 from bot.luck import P_BK, P_MD
+from bot.mumu import MuMuError, installation_files
 
 from . import __version__
 from .bookmarks import BookmarkRequest, BookmarkWorker, DeviceQuery, bookmark_evaluation, read_bookmark_history, snapshot
 from .console import ConsoleController
-from .gear_acquisition import GearScanWorker, STEPS
+from .fribbels_setup import FribbelsInstallers
+from .gear_acquisition import FribbelsEnvironmentCheck, GearScanWorker, STEPS
 from .history import END_STATUS, PAGE_SIZE, RECENT_CHOICES, TOTAL_FIELDS, DemoHistoryStore, SimulationProgress, display_record
 
 THEMES = ("dark", "light")
+ONBOARDING_STEPS = {
+    "home": ("shopLocation", "gearLocation", "start", "done"),
+    "shop": (
+        "why", "setup", "game", "gameDisplay", "gameClickEffects",
+        "gameLobbyMode", "gameLobbySettings", "gameCafe", "controls", "done",
+    ),
+    "gear": ("why", "setup", "auto", "file", "done"),
+    "history": ("done",),
+}
 REFRESH_OPTIONS = (30, 50, 100)
 DEMO_STEPS = 24
 SKYSTONES_PER_REFRESH = 3
@@ -29,15 +42,6 @@ MAX_REFRESH_COUNT = (2 ** 31 - 1) // SKYSTONES_PER_REFRESH
 
 def valid_refresh_count(count):
     return type(count) is int and 1 <= count <= MAX_REFRESH_COUNT
-
-
-def fribbels_program(path):
-    try:
-        file = Path(path)
-        name = "".join(part for part in file.stem.casefold() if part.isalnum())
-        return file.is_absolute() and file.suffix.casefold() == ".exe" and name == "fribbelse7optimizer" and file.is_file()
-    except (OSError, TypeError, ValueError):
-        return False
 
 
 def windows_animations_enabled():
@@ -57,9 +61,11 @@ class DemoController(QObject):
     motionChanged = Signal()
     runChanged = Signal()
     historyChanged = Signal()
+    onboardingChanged = Signal()
     settingsErrorChanged = Signal()
     devicesChanged = Signal()
     gearSettingsChanged = Signal()
+    fribbelsEnvironmentChanged = Signal()
     gearExportReady = Signal(QUrl)
     gearReviewRequested = Signal()
     gearStarted = Signal(str, int)
@@ -73,6 +79,11 @@ class DemoController(QObject):
         self._console = console if console is not None else ConsoleController(self._real_root.parent, self)
         self._console.append("工具箱", f"e7灰风工具箱 {__version__} 已启动")
         self._config = self._read_config()
+        saved_guides = self._config.get("onboarding_v1")
+        self._onboarding_progress = {
+            page: saved_guides[page] for page, steps in ONBOARDING_STEPS.items()
+            if isinstance(saved_guides, dict) and saved_guides.get(page) in steps
+        }
         self._notify_on_completion = self._config.get("notify_on_completion") is not False
         stored_theme = self._config.get("theme")
         self._theme = stored_theme if stored_theme in THEMES else "light"
@@ -91,11 +102,28 @@ class DemoController(QObject):
         if self._device_index >= 0 and all(choice["index"] != self._device_index for choice in self._devices):
             self._devices.append({"index": self._device_index, "label": f"实例 {self._device_index}"})
         self._device_error = ""
+        self._device_location_missing = False
         self._device_query = None
         self._worker = None
         fribbels = self._config.get("fribbels_exe")
+        if self._config.get("fribbels_managed") is True:
+            fribbels = str(managed_fribbels(self._real_root.parent))
         self._fribbels = fribbels if fribbels_program(fribbels) else ""
         self._gear_settings_error = ""
+        self._fribbels_check = None
+        saved_environment = self._config.get("fribbels_environment")
+        items = saved_environment.get("items") if isinstance(saved_environment, dict) else None
+        self._fribbels_environment = saved_environment if isinstance(items, list) and all(
+            isinstance(item, dict) and item.get("name") in COMPONENTS and item.get("state") in ("ready", "warning")
+            for item in items
+        ) else {}
+        self._fribbels_verified = False
+        self._fribbels_restart_boot = self._config.get("fribbels_restart_boot")
+        self._fribbels_installers = FribbelsInstallers(self._real_root.parent / "installers" / "fribbels", self)
+        self._fribbels_recheck_pending = False
+        self._fribbels_installers.installed.connect(self._fribbels_installation_finished)
+        self._fribbels_installers.changed.connect(self._recheck_after_install)
+        self.runChanged.connect(self._recheck_after_install)
         self._gear_state = {"status": "", "detail": "", "step": 0, "outcome": "", "logPath": ""}
         self._pending_gear_export = None
         self._run_mode = "simulation"
@@ -150,6 +178,51 @@ class DemoController(QObject):
     @Property(str, notify=themeChanged)
     def theme(self):
         return self._theme
+
+    @Property("QVariantMap", notify=onboardingChanged)
+    def onboardingProgress(self):
+        return self._onboarding_progress
+
+    @Slot(str, str)
+    def setOnboardingStep(self, page, step):
+        if step not in ONBOARDING_STEPS.get(page, ()) or self._onboarding_progress.get(page) == step:
+            return
+        self._save_onboarding({**self._onboarding_progress, page: step})
+
+    @Slot()
+    def resetOnboarding(self):
+        self._save_onboarding({})
+
+    @Slot(str, result=str)
+    def onboardingSetupIssue(self, chapter):
+        if self._device_query is not None:
+            return "MuMu 正在检测，请等检测完成。"
+        if not self._device_path or self._device_location_missing:
+            return "请检测 MuMu，或者手动选择安装目录。"
+        if self._device_error:
+            return "请重新检测 MuMu，确认实例列表能够读取。"
+        if self._device_index < 0:
+            return "请先选择安装了国服《第七史诗》的 MuMu 实例。"
+        try:
+            installation_files(self._device_path)
+        except MuMuError as error:
+            return str(error)
+
+        if chapter == "gear":
+            if self._fribbels_restart_required():
+                return "请重启 Windows，然后回到设置复检。"
+            if self._fribbels_check is not None or self._fribbels_installers.busy:
+                return "装备环境正在检查或安装，请等它完成。"
+            if not fribbels_program(self._fribbels):
+                return "请先选择或安装 Fribbels 程序。"
+            if not self._fribbels_ready():
+                return "请检查 Fribbels、Java、Python 和 Npcap，补齐缺少的项目。"
+        return ""
+
+    def _save_onboarding(self, progress):
+        self._onboarding_progress = progress
+        self._save_config({"onboarding_v1": progress}, "引导进度未能保存，请检查程序目录是否可写。")
+        self.onboardingChanged.emit()
 
     @Property(QObject, constant=True)
     def console(self):
@@ -362,6 +435,7 @@ class DemoController(QObject):
         return {
             "checking": self._device_query is not None, "choices": self._devices,
             "directory": self._device_path, "selected": self._device_index, "error": self._device_error,
+            "locationMissing": self._device_location_missing,
             "selectedLabel": next((choice["label"] for choice in self._devices
                                    if choice["index"] == self._device_index), ""),
         }
@@ -380,6 +454,7 @@ class DemoController(QObject):
             return
         self._console.append("工具箱", "正在检测 MuMu 实例")
         self._device_error = ""
+        self._device_location_missing = False
         self._device_query = DeviceQuery(directory, self)
         self._device_query.finished.connect(self._devices_ready)
         self.devicesChanged.emit()
@@ -392,6 +467,7 @@ class DemoController(QObject):
         self._device_query = None
         query.deleteLater()
         self._device_error = result.get("error", "")
+        self._device_location_missing = result.get("locationMissing", False)
         if not self._device_error:
             directory, choices = result["directory"], result["choices"]
             previous = self._device_index if self._device_path and Path(self._device_path) == Path(directory) else -1
@@ -423,6 +499,124 @@ class DemoController(QObject):
     def gearSettings(self):
         return {"executable": self._fribbels, "error": self._gear_settings_error}
 
+    @Property(QObject, constant=True)
+    def fribbelsInstallers(self):
+        return self._fribbels_installers
+
+    @Property("QVariantMap", notify=fribbelsEnvironmentChanged)
+    def fribbelsEnvironment(self):
+        checking = self._fribbels_check is not None
+        result = self._fribbels_environment
+        return {
+            "checking": checking,
+            "error": result.get("error", ""),
+            "ready": self._fribbels_ready(),
+            "restartRequired": self._fribbels_restart_required(),
+            "detected": result.get("checkedExecutable", "") if not self._fribbels else "",
+            "items": result.get("items") or [
+                {"name": name, "state": "idle", "status": "检查中" if checking else "未检查", "detail": ""}
+                for name in COMPONENTS
+            ],
+        }
+
+    def _fribbels_restart_required(self):
+        boot = self._fribbels_restart_boot
+        return type(boot) is int and abs(boot - windows_boot_time()) <= 5
+
+    def _fribbels_ready(self):
+        checked = self._fribbels_environment.get("checkedExecutable", "")
+        return (self._fribbels_verified and self._fribbels_check is None and bool(self._fribbels and checked)
+                and Path(self._fribbels) == Path(checked) and not self._fribbels_restart_required()
+                and {item["name"] for item in self._fribbels_environment.get("items", [])
+                     if item["state"] == "ready"} == set(COMPONENTS))
+
+    def _needed_fribbels_installers(self):
+        return [item["name"] for item in self._fribbels_environment.get("items", []) if item.get("needsDownload")]
+
+    @Slot()
+    def downloadMissingFribbelsInstallers(self):
+        if not self.busy and self._fribbels_check is None:
+            self._fribbels_installers.download_many(self._needed_fribbels_installers())
+
+    @Slot()
+    def checkFribbelsEnvironment(self):
+        if self.busy or self._fribbels_check is not None or self._fribbels_installers.busy:
+            return
+        self._fribbels_verified = False
+        candidate = self._fribbels or managed_fribbels(self._real_root.parent)
+        executable = str(candidate) if fribbels_program(candidate) else ""
+        self._fribbels_check = FribbelsEnvironmentCheck(executable, self._fribbels_installers.cache_directory, self)
+        self._fribbels_check.finished.connect(self._fribbels_environment_ready)
+        self.fribbelsEnvironmentChanged.emit()
+        self._fribbels_check.start()
+
+    @Slot()
+    def cancelFribbelsEnvironmentCheck(self):
+        if self._fribbels_check is not None:
+            self._fribbels_check.stop_event.set()
+
+    @Slot()
+    def _fribbels_environment_ready(self):
+        check = self._fribbels_check
+        self._fribbels_check = None
+        result = check.result
+        self._fribbels_verified = bool(result.get("items")) and not result.get("error") and not check.stop_event.is_set()
+        if self._fribbels_verified:
+            self._fribbels_environment = result
+            updates = {"fribbels_environment": result}
+            if self._fribbels_restart_boot is not None and not self._fribbels_restart_required():
+                self._fribbels_restart_boot = None
+                updates["fribbels_restart_boot"] = None
+            self._save_config(updates, "Fribbels 检查结果未能保存，请检查程序目录是否可写。")
+        elif result.get("error"):
+            self._fribbels_environment = result
+        if check.cached_installers is not None:
+            self._fribbels_installers.apply_cache_check(check.cached_installers)
+        check.deleteLater()
+        self.fribbelsEnvironmentChanged.emit()
+
+    @Slot(str, str, bool)
+    def _fribbels_installation_finished(self, name, executable, restart_required):
+        self._fribbels_verified = False
+        if executable and fribbels_program(executable):
+            self._select_fribbels(executable)
+        if restart_required:
+            self._fribbels_restart_boot = windows_boot_time()
+            self._save_config({"fribbels_restart_boot": self._fribbels_restart_boot}, "未能保存 Fribbels 重启状态。")
+        status = "已安装，等待 Windows 重启" if restart_required else "已安装"
+        self._console.append("装备配置", f"{name} {status}")
+        self._fribbels_recheck_pending = True
+        self.fribbelsEnvironmentChanged.emit()
+        self._recheck_after_install()
+
+    @Slot()
+    def _recheck_after_install(self):
+        if (self._fribbels_recheck_pending and not self.busy and self._fribbels_check is None
+                and not self._fribbels_installers.busy):
+            self._fribbels_recheck_pending = False
+            self.checkFribbelsEnvironment()
+
+    @Slot()
+    def useDetectedFribbels(self):
+        if not self._fribbels:
+            executable = self._fribbels_environment.get("checkedExecutable", "")
+            if executable:
+                self.chooseFribbels(QUrl.fromLocalFile(executable))
+
+    @Slot(result=bool)
+    def findManagedFribbels(self):
+        if self.busy or self._fribbels_check is not None or self._fribbels_installers.busy:
+            return False
+        program = managed_fribbels(self._real_root.parent)
+        try:
+            if not complete_fribbels(program):
+                return False
+        except OSError:
+            return False
+        self._select_fribbels(str(program))
+        self.checkFribbelsEnvironment()
+        return True
+
     @Property("QVariantMap", notify=runChanged)
     def gearScan(self):
         return {**self._gear_state, "canResume": not self.busy and self._pending_gear_export is not None}
@@ -438,26 +632,43 @@ class DemoController(QObject):
 
     @Slot(QUrl)
     def chooseFribbels(self, url):
-        if self.busy:
+        if self.busy or self._fribbels_check is not None:
             return
         file = url.toLocalFile() if url.isLocalFile() else ""
         if not fribbels_program(file):
             self._gear_settings_error = "请选择已安装的 FribbelsE7Optimizer.exe。"
         else:
-            self._fribbels = file
-            self._gear_settings_error = ""
-            self._save_config({"fribbels_exe": file}, "Fribbels 路径未能保存，请检查程序目录。")
+            self._select_fribbels(file)
+            return
         self.gearSettingsChanged.emit()
+
+    def _select_fribbels(self, file):
+        checked = self._fribbels_environment.get("checkedExecutable", "")
+        if Path(file) not in (Path(self._fribbels), Path(checked)):
+            self._fribbels_environment = {}
+            self._fribbels_verified = False
+        self._fribbels = file
+        self._gear_settings_error = ""
+        managed = Path(file) == managed_fribbels(self._real_root.parent)
+        self._save_config({"fribbels_exe": file, "fribbels_managed": managed,
+                           "fribbels_environment": self._fribbels_environment},
+                          "Fribbels 路径未能保存，请检查程序目录。")
+        self.gearSettingsChanged.emit()
+        self.fribbelsEnvironmentChanged.emit()
 
     @Slot(result=bool)
     def startGearScan(self):
-        if self.busy or self._device_query is not None or self._device_index < 0 or not self._device_path:
+        if (self.busy or self._device_query is not None or self._device_index < 0 or not self._device_path
+                or self._fribbels_installers.busy or not self._fribbels_ready()):
             return False
         if not fribbels_program(self._fribbels):
             self._gear_settings_error = "Fribbels 程序已无法访问，请重新选择。"
             self._console.append("装备获取", self._gear_settings_error, "warning")
             self._fribbels = ""
+            self._fribbels_environment = {}
+            self._fribbels_verified = False
             self.gearSettingsChanged.emit()
+            self.fribbelsEnvironmentChanged.emit()
             return False
         config = {"mumu_index": self._device_index, "mumu_dir": self._device_path}
         self._pending_gear_export = None

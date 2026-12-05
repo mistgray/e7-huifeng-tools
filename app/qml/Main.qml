@@ -8,6 +8,9 @@ ApplicationWindow {
     id: window
     required property var toolbox
     required property var equipment
+    property int effectsMode: 3
+    property int visualMode: 3
+    property Component previewToolbar
     property string page: "home"
     property int plannedRefreshes: 100
     property string customRefreshText: ""
@@ -22,6 +25,8 @@ ApplicationWindow {
     property bool startupPending: false
     property bool completionPending: false
     property bool finishedTaskDismissed: false
+    property bool arrivingFromCard: false
+    readonly property Item loadedPage: pageLoader.item
     readonly property Item startupSurface: titleBar.parent
     readonly property int gutter: width >= 850 ? 28 : 18
     signal taskPresentationRequested()
@@ -47,6 +52,28 @@ ApplicationWindow {
         id: colors
         dark: window.toolbox.theme === "dark"
         animations: window.toolbox.animationsEnabled
+        effectsMode: window.effectsMode
+        visualMode: window.visualMode
+    }
+    Theme {
+        id: gearColors
+        dark: colors.dark
+        animations: colors.animations
+        effectsMode: colors.mixedEffects ? 0 : colors.effectsMode
+    }
+    Theme {
+        id: historyColors
+        dark: colors.dark
+        animations: colors.animations
+        effectsMode: colors.mixedEffects ? 1 : colors.effectsMode
+        visualMode: colors.visualMode
+    }
+
+    OnboardingFlow {
+        id: onboarding
+        toolbox: window.toolbox
+        page: window.page
+        onNavigateRequested: destination => window.showPage(destination, false)
     }
 
     ParallelAnimation {
@@ -54,24 +81,28 @@ ApplicationWindow {
         onFinished: window.showCompletion()
         NumberAnimation {
             target: window.startupSurface; property: "opacity"; to: 1
-            duration: 250; easing.type: Easing.OutCubic
+            duration: colors.expressive ? 310 : colors.refined ? 210 : 250; easing.type: Easing.OutCubic
         }
         NumberAnimation {
             target: window.startupSurface; property: "scale"; to: 1
-            duration: 365; easing.type: Easing.OutCubic
+            duration: colors.expressive ? 475 : colors.refined ? 270 : 365; easing.type: Easing.OutCubic
         }
         NumberAnimation {
             target: window.startupSurface; property: "y"; to: 0
-            duration: 365; easing.type: Easing.OutCubic
+            duration: colors.expressive ? 440 : colors.refined ? 270 : 365; easing.type: Easing.OutCubic
         }
     }
-    Component.onCompleted: {
-        if (toolbox.startupAnimationEnabled) {
-            startupSurface.opacity = 0.85
-            startupSurface.scale = 0.976
-            startupSurface.y = 13
-            startupPending = true
-        }
+    Component.onCompleted: if (toolbox.startupAnimationEnabled) replayStartup()
+
+    function replayStartup() {
+        if (!toolbox.startupAnimationEnabled)
+            return
+        startupReveal.stop()
+        startupSurface.opacity = colors.expressive ? 0.88 : colors.refined ? 0.94 : 0.85
+        startupSurface.scale = colors.expressive ? 0.958 : colors.refined ? 0.984 : 0.976
+        startupSurface.y = colors.expressive ? 25 : colors.refined ? 9 : 13
+        startupPending = true
+        update()
     }
 
     function revealStartup() {
@@ -94,6 +125,12 @@ ApplicationWindow {
         completionPending = false
         completionFallback.stop()
         taskCompleted.open()
+    }
+
+    function closeCompletion() {
+        completionPending = false
+        completionFallback.stop()
+        taskCompleted.close()
     }
 
     function afterPresentationFrame() {
@@ -136,10 +173,19 @@ ApplicationWindow {
         }
     }
 
+    function allowManualNavigation(destination) {
+        if (destination !== window.page && onboarding.homeNavigationLocked) {
+            guideOverlay.nudge()
+            return false
+        }
+        return true
+    }
+
     function showPage(destination, focusContent) {
         if (destination === "gear" && toolbox.run.mode === "equipment")
             dismissFinishedTask()
         if (window.page !== destination) {
+            onboarding.changingPage(window.page, destination)
             if (destination === "history")
                 toolbox.prepareHistory()
             window.page = destination
@@ -215,17 +261,27 @@ ApplicationWindow {
     }
 
     function finishPendingClose() {
-        if (closeAfterTask && !toolbox.busy && !toolbox.deviceInfo.checking)
+        if (closeAfterTask && !toolbox.busy && !toolbox.deviceInfo.checking && !toolbox.fribbelsEnvironment.checking
+                && !toolbox.fribbelsInstallers.state.active)
             Qt.callLater(window.close)
     }
 
     onClosing: event => {
-        if (toolbox.busy || toolbox.deviceInfo.checking) {
+        if (toolbox.busy || toolbox.deviceInfo.checking || toolbox.fribbelsEnvironment.checking
+                || toolbox.fribbelsInstallers.state.active) {
             event.accepted = false
             closeAfterTask = true
             if (toolbox.busy)
                 toolbox.stop()
+            if (toolbox.fribbelsEnvironment.checking)
+                toolbox.cancelFribbelsEnvironmentCheck()
+            if (toolbox.fribbelsInstallers.state.active)
+                toolbox.fribbelsInstallers.cancel()
         }
+    }
+    Connections {
+        target: window.toolbox.fribbelsInstallers
+        function onChanged() { window.finishPendingClose() }
     }
     Connections {
         target: window.toolbox
@@ -238,6 +294,7 @@ ApplicationWindow {
             window.finishPendingClose()
         }
         function onDevicesChanged() { window.finishPendingClose() }
+        function onFribbelsEnvironmentChanged() { window.finishPendingClose() }
         function onGearReviewRequested() {
             if (!window.closeAfterTask) {
                 window.showPage("gear", true)
@@ -274,15 +331,15 @@ ApplicationWindow {
                 implicitWidth: 38
                 implicitHeight: 38
                 radius: 10
-                color: colors.wash
+                color: taskCompleted.dialogTheme.wash
                 Icon {
                     anchors.centerIn: parent
                     name: "check"
-                    color: colors.success
+                    color: taskCompleted.dialogTheme.success
                 }
             }
             UiText {
-                theme: colors
+                theme: taskCompleted.dialogTheme
                 text: taskCompleted.detail
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
@@ -293,13 +350,13 @@ ApplicationWindow {
             Item { Layout.fillWidth: true }
             ActionButton {
                 id: dismissCompletion
-                theme: colors
+                theme: taskCompleted.dialogTheme
                 text: "关闭"
                 Layout.bottomMargin: 12
                 onClicked: taskCompleted.reject()
             }
             ActionButton {
-                theme: colors
+                theme: taskCompleted.dialogTheme
                 text: taskCompleted.gearTask ? "查看装备" : "查看结算"
                 appearance: "primary"
                 endGlyph: "arrow"
@@ -337,6 +394,16 @@ ApplicationWindow {
         objectName: "appTitlebar"
         implicitHeight: chromeContent.implicitHeight + 1
         color: colors.titlebar
+
+        AccentGlow {
+            anchors.fill: parent
+            theme: colors
+            tone: colors.accent
+            strength: .77
+            cornerRadius: 10
+            lightX: .91
+            lightY: .04
+        }
 
         ColumnLayout {
             id: chromeContent
@@ -427,7 +494,10 @@ ApplicationWindow {
                     text: window.toolbox.deviceInfo.selected < 0
                         ? "MuMu · 未设置" : "MuMu · 实例 " + window.toolbox.deviceInfo.selected
                     Accessible.name: text + "，打开设备设置"
-                    onClicked: window.showPage("settings", true)
+                    onClicked: {
+                        if (window.allowManualNavigation("settings"))
+                            window.showPage("settings", true)
+                    }
                 }
                 ActionButton {
                     objectName: "themeToggleButton"
@@ -483,7 +553,10 @@ ApplicationWindow {
                             text: modelData.label
                             selected: window.page === modelData.page
                                       || (window.page === "result" && modelData.page === "history")
-                            onClicked: window.showPage(modelData.page, false)
+                            onClicked: {
+                                if (window.allowManualNavigation(modelData.page))
+                                    window.showPage(modelData.page, false)
+                            }
                         }
                     }
                     Item { Layout.fillWidth: true }
@@ -498,6 +571,12 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 Layout.margins: window.gutter
                 Accessible.role: Accessible.AlertMessage
+            }
+            Loader {
+                Layout.fillWidth: true
+                active: window.previewToolbar !== null
+                visible: active
+                sourceComponent: window.previewToolbar
             }
         }
         Rectangle {
@@ -519,6 +598,9 @@ ApplicationWindow {
         id: scroller
         objectName: "contentScroller"
         anchors.fill: parent
+        anchors.bottomMargin: guideOverlay.dockHeight
+        anchors.rightMargin: guideOverlay.settingsRightInset
+        anchors.topMargin: guideOverlay.settingsTopInset
         clip: true
         contentWidth: width
         contentHeight: pageLoader.y + pageLoader.height + window.gutter
@@ -529,30 +611,48 @@ ApplicationWindow {
             id: pageLoader
             objectName: "pageLoader"
             property bool loadedFirstPage: false
+            readonly property Theme pageTheme: window.page === "gear" ? gearColors
+                : window.page === "history" ? historyColors : colors
             x: window.gutter
             y: 25
             width: Math.max(0, scroller.width - 2 * window.gutter)
             height: item ? item.implicitHeight : 0
+            transformOrigin: Item.TopLeft
             transform: Translate { id: pageShift }
             ParallelAnimation {
                 id: pageReveal
+                onFinished: window.arrivingFromCard = false
                 NumberAnimation {
-                    target: pageLoader; property: "opacity"; from: 0.71; to: 1
-                    duration: 200; easing.type: Easing.OutCubic
+                    target: pageLoader; property: "opacity"; to: 1
+                    duration: pageLoader.pageTheme.expressive ? 260 : pageLoader.pageTheme.refined ? 150 : 200
+                    easing.type: Easing.OutCubic
                 }
                 NumberAnimation {
-                    target: pageShift; property: "y"; from: 10; to: 0
-                    duration: 235; easing.type: Easing.OutCubic
+                    target: pageShift; property: "y"; to: 0
+                    duration: pageLoader.pageTheme.expressive ? 320 : pageLoader.pageTheme.refined ? 160 : 235
+                    easing.type: Easing.OutCubic
+                }
+                NumberAnimation {
+                    target: pageShift; property: "x"; to: 0
+                    duration: pageLoader.pageTheme.expressive ? 310 : 0; easing.type: Easing.OutCubic
+                }
+                NumberAnimation {
+                    target: pageLoader; property: "scale"; to: 1
+                    duration: pageLoader.pageTheme.expressive ? 330 : 0; easing.type: Easing.OutCubic
                 }
             }
             onLoaded: {
-                if (loadedFirstPage && colors.animations)
-                    pageReveal.restart()
-                else {
-                    pageReveal.stop()
-                    opacity = 1
-                    pageShift.y = 0
-                }
+                pageReveal.stop()
+                const animate = loadedFirstPage && pageTheme.animations
+                const fromCard = window.arrivingFromCard && pageTheme.expressive
+                opacity = !animate ? 1 : pageTheme.expressive ? 0.69 : pageTheme.refined ? 0.88 : 0.71
+                pageShift.y = !animate ? 0 : fromCard ? 20 : pageTheme.expressive ? 14 : pageTheme.refined ? 6 : 10
+                pageShift.x = animate && fromCard ? 10 : 0
+                scale = animate && fromCard ? 0.984 : 1
+                if (animate)
+                    pageReveal.start()
+                else
+                    window.arrivingFromCard = false
                 loadedFirstPage = true
             }
             sourceComponent: {
@@ -567,6 +667,19 @@ ApplicationWindow {
                 }
             }
         }
+    }
+
+    OnboardingOverlay {
+        id: guideOverlay
+        parent: scroller.parent
+        anchors.fill: parent
+        z: 3
+        theme: colors
+        guide: onboarding
+        viewport: scroller
+        pageItem: pageLoader.item
+        presentationReady: window.visible && !window.startupPending && !startupReveal.running
+                           && !pageReveal.running && !taskCompleted.visible
     }
 
     footer: Rectangle {
@@ -653,7 +766,7 @@ ApplicationWindow {
                         color: colors.accent
                         Behavior on width {
                             enabled: colors.animations && window.toolbox.phase === "running"
-                            NumberAnimation { duration: 210; easing.type: Easing.OutCubic }
+                            NumberAnimation { duration: colors.expressive ? 280 : colors.refined ? 175 : 210; easing.type: Easing.OutCubic }
                         }
                     }
                 }
@@ -712,6 +825,9 @@ ApplicationWindow {
             theme: colors
             latest: window.toolbox.latestRecord
             onOpenTool: destination => {
+                if (!window.allowManualNavigation(destination))
+                    return
+                window.arrivingFromCard = colors.expressive && (destination === "shop" || destination === "gear")
                 if (destination === "history")
                     window.showHistory("real")
                 else
@@ -743,8 +859,10 @@ ApplicationWindow {
                     taskAction.forceActiveFocus(Qt.TabFocusReason)
             }
             onStartBookmarksRequested: {
-                if (window.toolbox.startBookmarks(window.plannedRefreshes, window.fastMode))
+                if (window.toolbox.startBookmarks(window.plannedRefreshes, window.fastMode)) {
+                    onboarding.complete("shop")
                     taskAction.forceActiveFocus(Qt.TabFocusReason)
+                }
             }
             onHistoryRequested: window.showHistory(window.toolbox.run.mode)
             onSettingsRequested: window.showPage("settings", true)
@@ -753,7 +871,7 @@ ApplicationWindow {
     Component {
         id: gearPage
         GearPage {
-            theme: colors
+            theme: gearColors
             equipment: window.equipment
             toolbox: window.toolbox
             onSettingsRequested: window.showPage("settings", true)
@@ -772,15 +890,20 @@ ApplicationWindow {
         SettingsPage {
             theme: colors
             toolbox: window.toolbox
+            guide: onboarding
         }
     }
     Component {
         id: historyPage
         HistoryPage {
-            theme: colors
+            theme: historyColors
             toolbox: window.toolbox
             viewportHeight: scroller.height - pageLoader.y - window.gutter
-            onOpenRecord: (record, index) => window.showRecord(record, index)
+            showGuideExample: onboarding.cue?.chapter === "history" && window.toolbox.historyInfo.count === 0
+            onOpenRecord: (record, index) => {
+                window.showRecord(record, index)
+                onboarding.complete("history")
+            }
         }
     }
     Component {
