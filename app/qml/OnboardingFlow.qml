@@ -11,20 +11,18 @@ QtObject {
     readonly property var cue: available && !toolbox.busy ? currentCue() : null
     readonly property bool homeNavigationLocked: page === "home" && cue?.chapter === "home"
     property string settingsOrigin: ""
-    property string settingsStage: ""
-    property int setupAttempts: 0
-    property string setupIssue: ""
-    readonly property string setupFeedback: [
-        "",
-        "还没配置完成。" + setupIssue,
-        "还没配置完成哦。" + setupIssue,
-        "还没配置完成哦。" + setupIssue.replace(/[。！？]$/, "") + "...",
-        "还差一点，配置好再点。", "还没好。", "？", "..."
-    ][setupAttempts]
+    readonly property bool configuring: page === "settings" && !!settingsOrigin && stepFor(settingsOrigin) !== "done"
     signal navigateRequested(string destination)
+    signal locateRequested(string target)
+
+    function replay(chapter) {
+        toolbox.replayChapter(chapter)
+        navigateRequested(chapter)
+    }
 
     function stepFor(chapter) {
-        return steps[chapter] || ""
+        const step = steps[chapter] || ""
+        return step.startsWith("practice") ? "practice" : step
     }
 
     function complete(chapter) {
@@ -36,10 +34,9 @@ QtObject {
         if (!available)
             return
         if (destination === "settings") {
-            settingsOrigin = stepFor(origin) === "setup" && ["shop", "gear"].includes(origin) ? origin : ""
-            settingsStage = ""
-            setupAttempts = 0
-            setupIssue = ""
+            settingsOrigin = ["setup", "practice"].includes(stepFor(origin)) && ["shop", "gear"].includes(origin) ? origin : ""
+            if (settingsOrigin && stepFor(settingsOrigin) !== "practice")
+                toolbox.setOnboardingStep(settingsOrigin, "practiceAuto")
         } else if (origin === "settings") {
             settingsOrigin = ""
         }
@@ -61,40 +58,9 @@ QtObject {
     function act(action, chapter) {
         switch (action) {
         case "settings":
-            toolbox.setOnboardingStep(chapter, "setup")
+            if (stepFor(chapter) !== "practice")
+                toolbox.setOnboardingStep(chapter, "setup")
             navigateRequested("settings")
-            break
-        case "fribbels":
-            settingsStage = "program"
-            break
-        case "fribbelsDependencies":
-            settingsStage = "dependencies"
-            break
-        case "practiceSetup":
-            setupAttempts = 0
-            setupIssue = ""
-            settingsStage = "practice"
-            break
-        case "verifySetup": {
-            const issue = toolbox.onboardingSetupIssue(chapter)
-            if (issue) {
-                setupAttempts = issue === setupIssue ? Math.min(setupAttempts + 1, 7) : 1
-                setupIssue = issue
-                return false
-            }
-            finishSetup()
-            break
-        }
-        case "askSkipSetup":
-            settingsStage = "skip"
-            break
-        case "skipSetup":
-            finishSetup()
-            break
-        case "replaySetup":
-            setupAttempts = 0
-            setupIssue = ""
-            settingsStage = ""
             break
         default:
             toolbox.setOnboardingStep(chapter, action)
@@ -117,7 +83,7 @@ QtObject {
                     ? "左侧点开某次刷取看详情，右侧可以查看累计运势和最近的走势。"
                     : "左边是一局示例。完成刷取后，可以在这里点开每局详情，右侧会显示累计统计和运势走势。",
                 "guide", "知道了", "done")
-        case "settings": return settingsCue()
+        case "settings": return null
         default: return null
         }
     }
@@ -131,7 +97,7 @@ QtObject {
                 "features", "下一个入口", "gearLocation")
         case "gearLocation":
             return card("home", 3, 4, "homeGearButton", "一键获取装备并评分",
-                "打开装备评分，就能从 MuMu 获取装备数据，再到百里查看装备分。",
+                "打开装备评分，就能从 MuMu 获取装备数据，并在工具箱里查看百里评分图。",
                 "features", "下一步", "start")
         case "start":
             return card("home", 4, 4, "latestRunCard", "刷取历史",
@@ -139,7 +105,7 @@ QtObject {
                 "guide", "完成引导", "done")
         default:
             return card("home", 1, 4, "", "欢迎来到灰风工具箱",
-                "我带你认一认首页的入口。首次打开秘密商店或装备评分时，还会有各自的引导。想重看时，打开「设置 → 重新查看引导」。",
+                "我带你认一认首页的入口。首次打开秘密商店或装备评分时，还会有各自的引导。想重看时，打开「设置 → 查看使用引导」。",
                 "welcome", "看看首页", "shopLocation")
         }
     }
@@ -155,16 +121,22 @@ QtObject {
         case "why":
             return card("shop", 2, 5, "", "为什么选择 e7灰风工具箱",
                 "选好次数就能挂机刷书签，结束后可以回看刷取结果和运势。实际速度会随设备和网络变化。",
-                "features", "开始配置", "setup",
+                "features", "自动配置", "settings",
                 ["快刷平均约 3 秒一刷", "无需手动启动 MuMu", "断网和意外恢复", "运势评价"])
+        case "practice":
+            return card(page, 3, 5, "",
+                "继续上次配置", "工具箱会重新检查已保存的设置，完成后再继续引导。", "setup", "继续配置", "settings")
         case "setup":
             return card("shop", 3, 5, "bookmarkSettingsButton", "找到游戏所在的 MuMu 实例",
                 "先到工具箱的设备设置确认 MuMu 安装目录，再选中装有国服《第七史诗》的实例。",
                 "setup", "前往设置", "settings")
         case "game":
-            return gameCard(1, "打开 MuMu 设备设置",
+            return Object.assign(gameCard(1, "打开 MuMu 设备设置",
                 "这部分约需 3–5 分钟。打开刚选中的 MuMu 实例，点右上角菜单，进入「设备设置」。可以边看图边操作，再回来点下一步。",
-                "mumu-menu", "下一步", "gameDisplay", "")
+                "mumu-menu", "下一步", "gameDisplay", ""), {
+                warning: "这些设置会影响工具箱识别游戏画面和进入秘密商店，请逐项确认后再刷取。",
+                waitSeconds: 5
+            })
         case "gameDisplay":
             return gameCard(2, "设置分辨率和 DPI",
                 "在 MuMu 的「设备设置 → 显示」中，选择 1280 × 720、240 DPI 并保存。碰到重启提示时，按 MuMu 提示重启实例。",
@@ -201,64 +173,28 @@ QtObject {
         case "done": return null
         case "why":
             return card("gear", 2, 5, "", "为什么选择 e7灰风工具箱",
-                "跟着设置准备好环境，之后就能一键获取装备，导出后直接打开百里评分网页。",
-                "features", "开始配置", "setup", ["按提示配置", "一键获取装备", "快速导出"])
+                "跟着设置准备好环境，之后就能一键获取装备、提交评分并保存结果图。",
+                "features", "自动配置", "settings", ["自动检测环境", "一键获取评分", "自动保存原图"])
+        case "practice":
+            return card(page, 3, 5, "",
+                "继续上次配置", "工具箱会重新检查已保存的设置，完成后再继续引导。", "setup", "继续配置", "settings")
         case "setup":
-            return card("gear", 3, 5, "gearSettingsButton", "准备 MuMu 和 Fribbels",
-                "先确认游戏所在的 MuMu 实例，再检查装备扫描需要的 Fribbels、Java、Python 和 Npcap。",
+            return card("gear", 3, 5, "gearAcquisitionCard", "认识 Fribbels 配装器",
+                "从游戏获取百里分时，需要先用配装器导出装备。工具箱可以自动完成这一步。已有配装器可以直接用，已有 gear.txt 可直接选文件评分。",
                 "setup", "前往设置", "settings")
         case "auto":
-            return card("gear", 4, 5, "gearAcquisitionCard", "一键获取装备",
-                "点「确认获取装备」开始。扫描期间尽量不要操作 MuMu 和 Fribbels。完成后，工具箱会自动选中新保存的装备文件。",
-                "guide", "看看如何评分", "file")
+            return card("gear", 4, 5, "gearAcquisitionCard", "一键获取评分",
+                "点击卡片，在弹窗里选择获取并评分，或仅导出装备。扫描期间尽量不要操作 MuMu 和 Fribbels，评分图会自动保存在本机。",
+                "guide", "看看已有文件怎么用", "file")
         case "file":
-            return card("gear", 5, 5, "gearFileCard", "查看百里装备分",
-                "获取完成后，点「打开评分网页」，在百里装备分上传这次生成的 gear.txt，即可查看评分。",
+            return card("gear", 5, 5, "gearFileCard", "用已有装备文件评分",
+                "如果手头已有 Fribbels 导出的 gear.txt，点「选择文件评分」即可直接评分。在「文件操作」中也能打开百里网页。",
                 "guide", "完成引导", "done")
         default:
             return card("gear", 1, 5, "", "欢迎使用装备评分",
-                "在这里一键从 MuMu 获取装备，再去百里装备分查看评分。",
+                "在这里一键从 MuMu 获取装备并生成百里评分，也可以使用已有的装备导出。",
                 "welcome", "继续", "why")
         }
     }
 
-    function settingsCue() {
-        if (!settingsOrigin || stepFor(settingsOrigin) === "done")
-            return null
-        if (settingsStage === "program")
-            return card("gear", 3, 5, "fribbelsProgramControls", "选择 Fribbels 程序",
-                "已经装好时，点「选择 Fribbels 程序」找到它的 exe。工具箱找到程序时，也可以点「使用检测到的程序」。尚未安装的话，下一步可以查看怎么安装。",
-                "setup", "查看环境检查", "fribbelsDependencies")
-        if (settingsStage === "dependencies")
-            return card("gear", 3, 5, "fribbelsDependencyRows", "检查四项扫描环境",
-                "点「检查环境」看这四项的状态，缺项可用「一键下载并安装」。Npcap 下载后需手动安装。首次配置 Java、Python 或 Npcap 后，请重启 Windows 再复检。",
-                "setup", "开始配置", "practiceSetup")
-        if (settingsStage === "practice" || settingsStage === "skip")
-            return configurationCue()
-        return mumuSettingsCue(settingsOrigin, 3, 5,
-            settingsOrigin === "shop" ? "开始配置" : "继续配置 Fribbels",
-            settingsOrigin === "shop" ? "practiceSetup" : "fribbels")
-    }
-
-    function configurationCue() {
-        const shop = settingsOrigin === "shop"
-        if (settingsStage === "skip") {
-            const feature = shop ? "自动刷取" : "一键获取装备"
-            return Object.assign(card(settingsOrigin, 3, 5, "", "先跳过配置？",
-                    "可以先看后面的引导。之后要使用" + feature + "，还需要回到设置完成配置。",
-                    "setup", "返回配置", "practiceSetup"),
-                { settingsPanel: true, secondary: "好的", secondaryAction: "skipSetup" })
-        }
-        return Object.assign(card(settingsOrigin, 3, 5, "", "现在可以动手配置了",
-                shop ? "在设置里检测 MuMu、选好游戏实例，完成后点下方按钮确认。"
-                    : "在设置里选好 MuMu 实例，完成 Fribbels 环境检查，再点下方按钮确认。",
-                "setup", "配置好了！", "verifySetup"),
-            { settingsPanel: true, secondary: "跳过", secondaryAction: "askSkipSetup" })
-    }
-
-    function mumuSettingsCue(chapter, position, total, primary, action) {
-        return card(chapter, position, total, "mumuSettingsCard", "检测 MuMu，再选择实例",
-            "点「检测 MuMu 设备」或「刷新实例列表」，工具箱会自动查找 MuMu。找不到时可手动选目录。图中的 #0、#1 各是一台虚拟设备，也就是一个实例。请选择装有国服《第七史诗》的那一台。",
-            "setup", primary, action, [], "mumu-device-manager")
-    }
 }

@@ -9,7 +9,11 @@ ColumnLayout {
     required property var toolbox
     readonly property var devices: picker.toolbox.deviceInfo
     readonly property bool locationMissing: !!devices.locationMissing
+    readonly property alias instanceBox: deviceCombo
+    property string highlight: ""
     property bool locationHelpOpen: false
+    function chooseDirectory() { installationPicker.open() }
+    function chooseInstance() { deviceCombo.popup.open() }
     spacing: 8
     onLocationMissingChanged: {
         if (locationMissing)
@@ -61,12 +65,25 @@ ColumnLayout {
             onClicked: picker.locationHelpOpen = !picker.locationHelpOpen
         }
     }
-    UiText {
-        theme: picker.theme
-        text: picker.devices.directory || "尚未设置安装目录"
-        color: theme.muted
-        elide: Text.ElideMiddle
+    RowLayout {
         Layout.fillWidth: true
+        spacing: 7
+
+        UiText {
+            theme: picker.theme
+            text: picker.devices.directory || "尚未设置安装目录"
+            color: theme.muted
+            elide: Text.ElideMiddle
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            Layout.maximumWidth: implicitWidth
+        }
+        ReadyBadge {
+            objectName: "mumuLocationReadyBadge"
+            theme: picker.theme
+            visible: picker.toolbox.mumuLocationReady === true
+        }
+        Item { Layout.fillWidth: true }
     }
     UiText {
         objectName: "deviceDiscoveryError"
@@ -98,6 +115,12 @@ ColumnLayout {
             color: theme.muted
             wrapMode: Text.Wrap
         }
+    }
+    UiText {
+        theme: picker.theme
+        visible: (picker.devices.choices.length > 0 && picker.devices.selected < 0) || picker.highlight === "instance"
+        text: picker.devices.choices.length ? "请选择安装了国服《第七史诗》的实例" : "未找到实例，请先在 MuMu 中创建设备，再刷新列表。"
+        color: picker.highlight === "instance" ? theme.danger : theme.muted
     }
     ComboBox {
         id: deviceCombo
@@ -133,8 +156,8 @@ ColumnLayout {
         background: Rectangle {
             radius: 9
             color: deviceCombo.down || deviceCombo.hovered ? picker.theme.raised : picker.theme.canvas
-            border.width: deviceCombo.visualFocus ? 2 : 1
-            border.color: deviceCombo.visualFocus ? picker.theme.accent : picker.theme.line
+            border.width: deviceCombo.visualFocus || picker.highlight === "instance" ? 2 : 1
+            border.color: picker.highlight === "instance" ? picker.theme.danger : deviceCombo.visualFocus ? picker.theme.accent : picker.theme.line
         }
 
         delegate: ItemDelegate {

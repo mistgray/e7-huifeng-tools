@@ -9,6 +9,7 @@ Button {
     property string glyph
     property string endGlyph
     property bool selected: false
+    property bool underline: true
 
     readonly property bool primary: appearance === "primary"
     readonly property bool navigation: appearance === "nav"
@@ -138,7 +139,7 @@ Button {
         width: control.theme.refined && !control.selected ? parent.width * 0.4 : parent.width
         opacity: control.selected ? 1 : 0
         color: control.theme.accent
-        visible: control.navigation
+        visible: control.navigation && control.underline
         Behavior on width {
             enabled: control.theme.refined && control.theme.animations
             NumberAnimation { duration: 160; easing.type: Easing.OutCubic }

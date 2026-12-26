@@ -10,6 +10,7 @@ import tempfile
 import time
 from uuid import uuid4
 
+from .progress import Progress, report
 from .bot import BookmarkBot, BotStopped
 from .device import Device, GAME_PKG
 from .gear_scan import GearScanError, gear_count, open_all_equipment
@@ -184,7 +185,7 @@ class FribbelsScanner:
         return summaries[status]
 
 
-def scan_equipment(config, executable, stop_event, log, *, progress=None, fribbels_ready=None,
+def scan_equipment(config, executable, stop_event, log, *, progress=None, on_progress=None, fribbels_ready=None,
                    output_directory=None):
     progress = progress or (lambda _stage: None)
     if stop_event.is_set():
@@ -193,6 +194,7 @@ def scan_equipment(config, executable, stop_event, log, *, progress=None, fribbe
     log('正在检查 MuMu 设备配置')
     device = Device(index=config.get('mumu_index'), mumu_dir=config.get('mumu_dir') or None,
                     log=log, stop_event=stop_event, interruptible_adb=True)
+    device.on_progress = on_progress
     scanner = None
     needs_cleanup = True
     try:
@@ -208,6 +210,7 @@ def scan_equipment(config, executable, stop_event, log, *, progress=None, fribbe
         bot = BookmarkBot(
             device, str(points_file()), cfg={"save_dir": str(directory / "diagnostics")}, log=log
         )
+        bot.on_progress = on_progress
         bot._check_stop()
         progress(GearScanStage.STARTING_SCAN)
         if fribbels_ready is not None:
@@ -223,6 +226,7 @@ def scan_equipment(config, executable, stop_event, log, *, progress=None, fribbe
         if 'E7_GAME_CLOSED' not in device.shell('am force-stop %s && echo E7_GAME_CLOSED' % GAME_PKG):
             bot._check_stop()
             raise GearScanError('无法关闭第七史诗来准备扫描。')
+        report(device, Progress.SCAN_START)
         log('正在启动 Fribbels 扫描')
         confirmation = scanner.start()
         if confirmation == 'scanner-process':
@@ -232,8 +236,7 @@ def scan_equipment(config, executable, stop_event, log, *, progress=None, fribbe
         bot._check_stop()
         progress(GearScanStage.OPENING_GAME)
         log('正在启动第七史诗并进入大厅')
-        device.launch_game(wait_load=False)
-        if not device.wait_foreground(GAME_PKG, timeout=90):
+        if not device.launch_game(timeout=90):
             bot._check_stop()
             raise GearScanError('等待第七史诗启动超时。')
         device.start_fast_capture()
@@ -259,7 +262,9 @@ def scan_equipment(config, executable, stop_event, log, *, progress=None, fribbe
     finally:
         try:
             if scanner is not None and scanner.scanning and needs_cleanup:
-                log(f'正在收尾 Fribbels 扫描，最多等待 {FRIBBELS_CANCEL_TIMEOUT} 秒')
+                detail = f'正在收尾 Fribbels 扫描，最多等待 {FRIBBELS_CANCEL_TIMEOUT} 秒'
+                report(device, Progress.SCAN_CLEANUP, detail)
+                log(detail)
                 try:
                     summary = scanner.cancel()
                 except (GearScanError, OSError) as error:

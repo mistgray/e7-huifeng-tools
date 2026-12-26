@@ -30,9 +30,9 @@ class DeviceLaunchTests(unittest.TestCase):
     def test_interruptible_adb_releases_wait_without_retrying_the_command(self):
         self.device.adb_path = Path('adb.exe')
         self.device._adb_env = {}
-        self.device._interruptible_adb = True
+        self.device._interruptible_adb = False
         with patch('bot.device.run_captured', side_effect=ProcessCancelled) as run:
-            self.assertEqual(self.device._adb_result(['shell', 'echo ok'], timeout=40), (False, b''))
+            self.assertEqual(self.device._adb_result(['shell', 'echo ok'], timeout=40, interruptible=True), (False, b''))
         run.assert_called_once()
         self.assertIs(run.call_args.kwargs['stop_event'], self.device.stop_event)
 
@@ -161,6 +161,23 @@ class DeviceConnectionTests(unittest.TestCase):
         self.device._adb_result = Mock()
         self.device._stop_sleep = Mock(return_value=False)
 
+    def use_fake_clock(self):
+        self.clock = 0.
+        clock = patch("bot.device.time.monotonic", side_effect=lambda: self.clock)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+        def sleep(seconds):
+            self.clock += seconds
+            return self.device.stop_event.is_set()
+
+        self.device._stop_sleep.side_effect = sleep
+
+    def expired_adb(self, _args, timeout, *, interruptible):
+        self.assertTrue(interruptible)
+        self.clock += timeout
+        return False, b""
+
     def test_startup_waits_for_command_after_port_and_device_appear(self):
         self.device._adb_result.side_effect = [
             (True, b""),
@@ -197,10 +214,10 @@ class DeviceConnectionTests(unittest.TestCase):
         self.device._stop_sleep.assert_not_called()
 
     def test_timeout_keeps_connection_attempts_bounded(self):
-        self.device._adb_result.return_value = False, b"server not ready"
-        with patch("bot.device.time.monotonic", side_effect=[0, 0, 0, 1, 2]):
-            self.assertFalse(self.device.wait_for_adb(timeout=2))
-        self.device._adb_result.assert_called_once_with(["start-server"], timeout=2)
+        self.use_fake_clock()
+        self.device._adb_result.side_effect = self.expired_adb
+        self.assertFalse(self.device.wait_for_adb(timeout=2))
+        self.device._adb_result.assert_called_once_with(["start-server"], timeout=2, interruptible=True)
         self.device.log.assert_called_with("[device] 等待 MuMu ADB 就绪超时")
 
     def test_existing_connection_recovery_prefers_selected_instance(self):
@@ -208,10 +225,93 @@ class DeviceConnectionTests(unittest.TestCase):
         self.device._adb_result.side_effect = [(True, b""), (True, b""), (True, b"ok\n")]
         self.assertTrue(self.device.heal())
         self.assertEqual(self.device._adb_result.call_args_list, [
-            call(["disconnect", self.device.serial], 3),
-            call(["connect", self.device.serial], 3),
-            call(["-s", self.device.serial, "shell", "echo ok"], timeout=3),
+            call(["disconnect", self.device.serial], timeout=3, interruptible=True),
+            call(["connect", self.device.serial], timeout=3, interruptible=True),
+            call(["-s", self.device.serial, "shell", "echo ok"], timeout=3, interruptible=True),
         ])
+
+    def test_recovery_uses_selected_instances_current_port_only(self):
+        self.device.serial = "127.0.0.1:16384"
+        self.device.port.return_value = 16416
+        self.device._adb_result.side_effect = [(True, b""), (True, b""), (True, b"ok\n")]
+        self.assertTrue(self.device.heal())
+        commands = [entry.args[0] for entry in self.device._adb_result.call_args_list]
+        self.assertEqual(commands, [["disconnect", "127.0.0.1:16416"], ["connect", "127.0.0.1:16416"],
+                                    ["-s", "127.0.0.1:16416", "shell", "echo ok"]])
+
+    def test_recovery_steps_share_remaining_time_with_the_caller(self):
+        self.use_fake_clock()
+        self.device.serial = "127.0.0.1:16384"
+        self.device._adb_result.side_effect = self.expired_adb
+        self.assertFalse(self.device._ensure(deadline=7.5))
+        self.assertEqual([entry.kwargs["timeout"] for entry in self.device._adb_result.call_args_list], [3, 3, 1.5])
+        self.assertEqual(self.clock, 7.5)
+        self.device.log.assert_called_with("[device] 重连超时")
+
+    def test_runtime_recovery_is_capped_at_thirty_seconds_even_with_a_longer_outer_wait(self):
+        self.use_fake_clock()
+        self.device.serial = "127.0.0.1:16384"
+        self.device._adb_result.side_effect = self.expired_adb
+
+        def port(timeout, *, fallback):
+            self.clock += timeout
+            return fallback
+
+        self.device.port.side_effect = port
+        self.assertFalse(self.device._ensure(deadline=120))
+        self.assertEqual(self.clock, 30)
+        self.device.log.assert_called_with("[device] 重连超时")
+
+    def test_adb_screenshot_keeps_raw_and_png_attempts_in_one_budget(self):
+        self.use_fake_clock()
+        self.device.serial = "127.0.0.1:16384"
+        self.device._alive = Mock(return_value=True)
+        self.device._adb_result.side_effect = self.expired_adb
+        self.assertIsNone(self.device.screenshot(deadline=60))
+        calls = self.device._adb_result.call_args_list
+        self.assertEqual([call.kwargs["timeout"] for call in calls], [10, 10, 10])
+        self.assertEqual(self.clock, 30)
+        self.assertEqual([call.args[0][-1] for call in calls], ["screencap", "-p", "-p"])
+
+    def test_adb_screenshot_reconnect_uses_the_callers_remaining_time(self):
+        self.use_fake_clock()
+        self.device.serial = "127.0.0.1:16384"
+
+        def capture(args, timeout, **kwargs):
+            if args[-1] == "screencap":
+                self.clock += 1
+                return False, b""
+            return self.expired_adb(args, timeout, **kwargs)
+
+        self.device._adb_result.side_effect = capture
+        self.assertIsNone(self.device.screenshot(deadline=6))
+        calls = self.device._adb_result.call_args_list
+        self.assertEqual([call.kwargs["timeout"] for call in calls], [6, 3, 2])
+        self.assertEqual([call.args[0][0] for call in calls], ["-s", "-s", "disconnect"])
+        self.assertEqual(self.clock, 6)
+
+    def test_stop_during_raw_screenshot_prevents_png_or_reconnect(self):
+        self.device.serial = "127.0.0.1:16384"
+
+        def stop_capture(*args, **kwargs):
+            self.assertTrue(kwargs["interruptible"])
+            self.device.stop_event.set()
+            return False, b""
+
+        self.device._adb_result.side_effect = stop_capture
+        self.assertIsNone(self.device.screenshot())
+        self.device._adb_result.assert_called_once()
+
+    def test_stop_during_targeted_reconnect_skips_remaining_commands(self):
+        self.device.serial = "127.0.0.1:16384"
+
+        def stop_during_disconnect(_args, **_kwargs):
+            self.device.stop_event.set()
+            return False, b""
+
+        self.device._adb_result.side_effect = stop_during_disconnect
+        self.assertFalse(self.device.heal())
+        self.device._adb_result.assert_called_once_with(["disconnect", self.device.serial], timeout=3, interruptible=True)
 
     def test_instance_list_retries_an_incomplete_reply_within_one_budget(self):
         read_command = Mock(side_effect=['{"0":', '{"0":{"index":0,"name":"MuMu"}}'])
@@ -251,12 +351,67 @@ class DeviceConnectionTests(unittest.TestCase):
         self.device._adb_result.assert_not_called()
 
     def test_foreground_wait_stops_before_querying_and_caps_sleep(self):
-        self.device.foreground_package = Mock(return_value="com.game.other")
+        self.use_fake_clock()
+
+        def foreground(**_kwargs):
+            self.clock += 1
+            return "com.game.other"
+
+        self.device.foreground_package = Mock(side_effect=foreground)
         self.device.stop_event.set()
         self.assertFalse(self.device.wait_foreground("com.game"))
         self.device.foreground_package.assert_not_called()
         self.device.stop_event.clear()
-        with patch("bot.device.time.monotonic", side_effect=[0, 0, 1, 2]):
-            self.assertFalse(self.device.wait_foreground("com.game", timeout=2))
-        self.device.foreground_package.assert_called_once()
+        self.assertFalse(self.device.wait_foreground("com.game", timeout=2))
+        self.device.foreground_package.assert_called_once_with(deadline=2)
         self.device._stop_sleep.assert_called_once_with(1)
+
+    def test_launch_requires_known_foreground_and_never_repeats_a_sent_command(self):
+        self.use_fake_clock()
+        self.device.serial = "127.0.0.1:16384"
+        self.device._ensure = Mock(return_value=True)
+        frames = iter((b"mCurrentFocus=null", b"mCurrentFocus: Window{1 u0 com.android.launcher/.Main}",
+                       b"mCurrentFocus=Window{1 u0 com.android.launcher/.Main}",
+                       b"mCurrentFocus=Window{2 u0 com.example.game/.Main}"))
+
+        def adb(args, **_kwargs):
+            if args[-1].startswith("monkey"):
+                return False, b""
+            return True, next(frames)
+
+        self.device._adb_result.side_effect = adb
+        self.assertTrue(self.device.launch_game("com.example.game", timeout=15))
+        commands = [entry.args[0][-1] for entry in self.device._adb_result.call_args_list]
+        self.assertEqual([command.split()[0] for command in commands], ["dumpsys", "dumpsys", "monkey", "dumpsys", "dumpsys"])
+
+    def test_launch_does_not_treat_missing_adb_or_focus_as_the_game_being_closed(self):
+        self.use_fake_clock()
+        self.device._ensure = Mock(return_value=False)
+        with self.assertRaisesRegex(MuMuError, "ADB 连接"):
+            self.device.launch_game(timeout=5)
+        self.device._adb_result.assert_not_called()
+
+        self.device._ensure.return_value = True
+        self.device._adb_result.return_value = True, b"mCurrentFocus=null"
+        with self.assertRaisesRegex(MuMuError, "未能确认前台应用"):
+            self.device.launch_game(timeout=5)
+        self.assertTrue(all(entry.args[0][-1].startswith("dumpsys") for entry in self.device._adb_result.call_args_list))
+
+    def test_launch_command_and_foreground_poll_use_one_budget(self):
+        self.use_fake_clock()
+        self.device.serial = "127.0.0.1:16384"
+        self.device._ensure = Mock(return_value=True)
+
+        def adb(args, timeout, **_kwargs):
+            if args[-1].startswith("monkey"):
+                self.clock += 3
+                self.assertEqual(timeout, 4)
+                return True, b""
+            self.clock += timeout if self.clock else 1
+            return True, b"mCurrentFocus=Window{1 u0 com.android.launcher/.Main}"
+
+        self.device._adb_result.side_effect = adb
+        with self.assertRaisesRegex(MuMuError, "进入前台超时"):
+            self.device.launch_game(timeout=5)
+        self.assertEqual([entry.kwargs["timeout"] for entry in self.device._adb_result.call_args_list], [3, 4, 1])
+        self.assertEqual(self.clock, 5)

@@ -115,6 +115,10 @@ class EquipmentController(QObject):
     def folder(self):
         return QUrl.fromLocalFile(str(self._folder))
 
+    @Property(QUrl, notify=changed)
+    def selectedFile(self):
+        return QUrl.fromLocalFile(str(self._path)) if self._path is not None else QUrl()
+
     @Slot(result=QUrl)
     def prepareGearFolder(self):
         if self._data_root is not None:
@@ -175,6 +179,10 @@ class EquipmentController(QObject):
         self._error = "选中的装备文件已无法访问，请重新选择。"
         self.changed.emit()
         return None
+
+    @Slot()
+    def refreshSelection(self):
+        self._current_file()
 
     def _open(self, url, error):
         self._error = "" if QDesktopServices.openUrl(url) else error

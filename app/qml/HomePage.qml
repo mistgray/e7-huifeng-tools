@@ -1,416 +1,168 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
-import QtQuick.Layouts
+import QtQuick.Shapes
 
-ColumnLayout {
-    id: page
+Item {
+    id: dash
     required property Theme theme
     required property var latest
-    readonly property bool hasRecord: typeof latest.time === "string"
-    readonly property var latestRating: latest.evaluation ? latest.evaluation.total : null
     signal openTool(string destination)
+    readonly property var t: theme
+    readonly property var last: latest
+    readonly property bool hasRecord: !!last.time
+    readonly property bool pair: width >= 830
+    readonly property bool wide: width >= 925
+    property real arrivalProgress: 1
+    implicitHeight: pair ? 476 : 665
 
-    spacing: 22
-    PageHeading {
-        theme: page.theme
-        title: "工具箱"
-        summary: "《第七史诗》国服 · MuMu 模拟器"
-        Layout.fillWidth: true
+    function stage(step) {
+        const p = Math.max(0, Math.min(1, (arrivalProgress - step * .1) / .7))
+        return 1 - Math.pow(1 - p, 3)
     }
-
-    GridLayout {
-        columns: width >= 712 ? 2 : 1
-        columnSpacing: 16
-        rowSpacing: 16
-        Layout.fillWidth: true
-
-        ColumnLayout {
-            spacing: 14
-            Layout.fillWidth: true
-            Layout.horizontalStretchFactor: 3
-            Layout.minimumWidth: 300
-
-            AbstractButton {
-                id: hero
-                objectName: "homeShopButton"
-                property real highlight: down ? 1 : hovered ? 0.55 : 0
-                text: "秘密商店"
-                Layout.fillWidth: true
-                implicitHeight: Math.max(226, heroCopy.implicitHeight + 48)
-                padding: 0
-                hoverEnabled: true
-                focusPolicy: Qt.StrongFocus
-                Accessible.role: Accessible.Button
-                Accessible.description: "设置刷取"
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
-                Keys.onReturnPressed: hero.click()
-                Keys.onEnterPressed: hero.click()
-                onClicked: page.openTool("shop")
-                Behavior on highlight {
-                    enabled: page.theme.animations
-                    NumberAnimation { duration: hero.down ? 85 : page.theme.refined ? 145 : 85; easing.type: Easing.OutCubic }
+    component Copy: UiText { theme: dash.t }
+    component Card: AbstractButton {
+        required property int step
+        readonly property real arrival: dash.stage(step)
+        opacity: arrival
+        transform: Translate { y: 14 * (1 - arrival) }
+        hoverEnabled: true
+        HoverHandler { cursorShape: Qt.PointingHandCursor }
+        scale: down ? .985 : hovered ? 1.008 : 1
+        Behavior on scale { enabled: dash.theme.animations; NumberAnimation { duration: 145; easing.type: Easing.OutCubic } }
+    }
+    Copy { text: "工具箱"; font.pixelSize: 34; font.bold: true }
+    Copy { x: 124; y: 19; text: "国服《第七史诗》"; color: t.muted }
+    ActionButton {
+        anchors.right: parent.right
+        theme: t; appearance: "link"; text: "设备设置"; glyph: "settings"
+        onClicked: dash.openTool("settings")
+    }
+    Repeater {
+        model: 2
+        Card {
+            id: tool
+            required property int index
+            readonly property bool shop: index === 0
+            readonly property bool compact: !dash.pair
+            readonly property bool purple: dash.pair && shop
+            readonly property color ink: purple ? "white" : dash.t.ink
+            readonly property color detail: purple ? "#eee8ff" : dash.t.muted
+            objectName: shop ? "homeShopButton" : "homeGearButton"
+            step: index+1
+            x: dash.pair ? index*(width + 20) : 0
+            y: dash.pair ? 72 : 72 + 199 * index
+            width: dash.pair ? (dash.width - 20)/2 : dash.width
+            height: dash.pair ? 236 : 181
+            text: shop ? "秘密商店" : "装备评分"
+            onClicked: dash.openTool(shop ? "shop" : "gear")
+            background: Rectangle {
+                radius: 20; clip: true
+                border.color: tool.hovered || tool.visualFocus ? dash.t.accent : tool.purple ? "transparent" : dash.t.line
+                gradient: Gradient {
+                    orientation: Gradient.Horizontal
+                    GradientStop { position: 0; color: tool.purple ? (dash.t.dark?"#382762":"#513490") : tool.shop ? dash.t.heroStart : dash.t.surface }
+                    GradientStop { position: 1; color: tool.purple ? (dash.t.dark?"#61459f":"#7859d2") : tool.shop ? dash.t.heroEnd : dash.t.raised }
                 }
-
-                contentItem: Rectangle {
-                    objectName: "homeShopSurface"
-                    radius: 17
-                    border.width: hero.visualFocus ? 2 : 1
-                    border.color: hero.visualFocus ? page.theme.accent
-                        : Qt.tint(page.theme.line, Qt.alpha(page.theme.accent, 0.55 * hero.highlight))
-                    clip: true
-                    scale: page.theme.animations && hero.down ? (page.theme.refined ? 0.992 : 0.986) : 1
-                    Behavior on scale {
-                        enabled: page.theme.animations
-                        NumberAnimation { duration: hero.down ? 75 : page.theme.expressive ? 175 : 100; easing.type: Easing.OutCubic }
-                    }
-                    gradient: Gradient {
-                        orientation: Gradient.Horizontal
-                        GradientStop {
-                            position: 0
-                            color: Qt.tint(page.theme.heroStart, Qt.alpha(page.theme.accent, 0.09 * hero.highlight))
-                        }
-                        GradientStop {
-                            position: 1
-                            color: Qt.tint(page.theme.heroEnd, Qt.alpha(page.theme.accent, 0.18 * hero.highlight))
-                        }
-                    }
-
-                    AccentGlow {
-                        anchors.fill: parent
-                        theme: page.theme
-                        tone: page.theme.accent
-                        strength: .74 + .40 * hero.highlight
-                        cornerRadius: parent.radius
-                        lightX: .93
-                        lightY: .09
-                        contours: true
-                    }
-
-                    Item {
-                        id: illustration
-                        anchors.right: parent.right
-                        anchors.rightMargin: 14
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: 154
-                        height: 152
-                        visible: hero.width >= 404
-                        Accessible.ignored: true
-                        transform: Translate {
-                            x: page.theme.expressive && page.theme.animations ? -9 * hero.highlight : 0
-                            y: page.theme.expressive && page.theme.animations ? -5 * hero.highlight : 0
-                        }
-
-                        Rectangle {
-                            width: 126
-                            height: 44
-                            anchors.centerIn: parent
-                            radius: height / 2
-                            rotation: -22
-                            color: "transparent"
-                            border.color: page.theme.accent
-                            opacity: 0.28
-                        }
-                        Rectangle {
-                            width: 62
-                            height: 91
-                            x: 71
-                            y: 32
-                            radius: 11
-                            rotation: 17
-                            color: page.theme.wash
-                            border.color: page.theme.line
-                        }
-                        Rectangle {
-                            width: 69
-                            height: 96
-                            x: 48
-                            y: 27
-                            radius: 11
-                            rotation: -14
-                            color: page.theme.surface
-                            border.color: page.theme.line
-
-                            Icon {
-                                name: "bookmark"
-                                color: page.theme.accent
-                                width: 27
-                                height: 27
-                                x: 13
-                                y: 16
-                            }
-                            Rectangle {
-                                x: 15
-                                y: 61
-                                width: 30
-                                height: 3
-                                radius: 2
-                                color: page.theme.accent
-                                opacity: 0.42
-                            }
-                            Rectangle {
-                                x: 15
-                                y: 71
-                                width: 19
-                                height: 3
-                                radius: 2
-                                color: page.theme.accent
-                                opacity: 0.27
-                            }
-                        }
-                        Icon {
-                            x: 117
-                            y: 18
-                            width: 21
-                            height: 21
-                            name: "sparkle"
-                            color: page.theme.accent
-                        }
-                    }
-
-                    ColumnLayout {
-                        id: heroCopy
-                        anchors.left: parent.left
-                        anchors.leftMargin: 23
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: parent.width - 46 - (illustration.visible ? 147 : 0)
-                        spacing: 7
-
-                        Rectangle {
-                            implicitWidth: 38
-                            implicitHeight: 38
-                            radius: 10
-                            color: page.theme.surface
-                            Icon {
-                                anchors.centerIn: parent
-                                name: "shop"
-                                color: page.theme.accent
-                            }
-                        }
-                        UiText {
-                            theme: page.theme
-                            Layout.topMargin: 4
-                            text: "秘密商店"
-                            font.pixelSize: 27
-                            font.weight: Font.Bold
-                            Accessible.role: Accessible.Heading
-                        }
-                        UiText {
-                            theme: page.theme
-                            text: "自动刷新商店，购买誓约书签和神秘奖牌。"
-                            color: theme.muted
-                            wrapMode: Text.Wrap
-                            Layout.fillWidth: true
-                        }
-                        Rectangle {
-                            objectName: "homeShopLaunch"
-                            implicitWidth: shopCallToAction.implicitWidth + 26
-                            implicitHeight: 42
-                            Layout.topMargin: 9
-                            radius: 12
-                            color: Qt.tint(page.theme.accent, Qt.alpha(page.theme.accentPressed, 0.55 * hero.highlight))
-                            Accessible.ignored: true
-
-                            RowLayout {
-                                id: shopCallToAction
-                                anchors.centerIn: parent
-                                spacing: 7
-                                UiText {
-                                    theme: page.theme
-                                    text: "设置刷取"
-                                    color: page.theme.accentInk
-                                    font.weight: Font.DemiBold
-                                }
-                                Icon { name: "arrow"; color: page.theme.accentInk }
-                            }
+                Shape {
+                    visible: true
+                    width: 128; height: 128
+                    anchors.right: parent.right; anchors.rightMargin: dash.wide ? 35 : 14
+                    anchors.verticalCenter: parent.verticalCenter
+                    preferredRendererType: Shape.CurveRenderer
+                    rotation: tool.shop ? -10 : 0
+                    scale: (dash.wide ? 1 : .79) * (tool.hovered ? 1.045 : 1)
+                    opacity: (tool.shop ? .52 : .42) + (tool.hovered ? .16 : 0)
+                    Behavior on scale { enabled: dash.theme.animations; NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+                    Behavior on opacity { enabled: dash.theme.animations; NumberAnimation { duration: 180 } }
+                    ShapePath {
+                        strokeColor: tool.shop ? "white" : dash.t.accent
+                        strokeWidth: 3
+                        joinStyle: ShapePath.RoundJoin
+                        capStyle: ShapePath.RoundCap
+                        fillColor: Qt.alpha(strokeColor,.10)
+                        PathSvg {
+                            path: tool.shop
+                                ? "M31 112 V26 Q31 16 41 16 H87 Q97 16 97 26 V112 L64 90 Z M48 36 H80"
+                                : "M10 51 L35 24 H93 L118 51 L64 108 Z M10 51 H118 M35 24 L46 51 L64 108 L82 51 L93 24 M46 51 L64 24 L82 51"
                         }
                     }
                 }
             }
-
-            ActionButton {
-                id: gearShortcut
-                objectName: "homeGearButton"
-                theme: page.theme
-                appearance: "row"
-                text: "装备评分"
-                Accessible.description: "打开装备评分"
-                Layout.fillWidth: true
-                onClicked: page.openTool("gear")
-
-                contentItem: RowLayout {
-                    spacing: 10
-                    scale: gearShortcut.feedbackScale
-                    transform: Translate { y: gearShortcut.feedbackOffset }
-
-                    Rectangle {
-                        implicitWidth: 39
-                        implicitHeight: 39
-                        radius: 10
-                        color: page.theme.wash
-                        Icon {
-                            anchors.centerIn: parent
-                            name: "diamond"
-                            color: page.theme.accent
-                        }
-                    }
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        spacing: 2
-                        UiText {
-                            theme: page.theme
-                            text: gearShortcut.text
-                            font.pixelSize: 16
-                            font.weight: Font.DemiBold
-                        }
-                        UiText {
-                            theme: page.theme
-                            text: "用装备导出文件查看百里评分。"
-                            color: theme.muted
-                            wrapMode: Text.Wrap
-                            Layout.fillWidth: true
-                        }
-                    }
-                    Icon {
-                        name: "arrow"
-                        color: gearShortcut.hovering ? page.theme.accent : page.theme.muted
-                    }
+            Icon {
+                x: 28; y: tool.compact ? 35 : 28
+                width: 24; height: 24; color: tool.purple ? "white" : dash.t.accent
+                name: tool.shop ? "shop" : "diamond"
+            }
+            Copy {
+                x: tool.compact ? 62 : 28; y: tool.compact ? 29 : 66
+                text: tool.text; font.bold: true; font.pixelSize: tool.compact ? 24 : 29; color: tool.ink
+            }
+            Copy {
+                x: 28; y: tool.compact ? 78 : 116; color: tool.detail
+                text: tool.shop ? "自动刷新，购买誓约书签和神秘奖牌" : "一键获取装备，查看百里评分"
+            }
+            Rectangle {
+                x: 28; y: parent.height - (tool.compact ? 60 : 70); visible: true
+                width: 123; height: 42; radius: 12
+                color: tool.purple ? "#ffffff" : tool.shop ? dash.t.accent : dash.t.wash
+                Row {
+                    anchors.centerIn: parent; spacing: 9
+                    Copy { id:cta; text: tool.shop ? "设置刷取" : "获取评分";font.bold:true
+                        color:tool.purple?"#513490":tool.shop?dash.t.accentInk:dash.t.accent }
+                    Icon { name:"arrow";color:cta.color;anchors.verticalCenter:parent.verticalCenter }
                 }
             }
         }
-
+    }
+    Card {
+        id: recent
+        step: 3
+        objectName: "homeHistoryButton"
+        text: "最近一次刷取"
+        x: 0; y: pair ? 326 : 470
+        width: dash.width; height: pair ? 150 : 195
+        onClicked: dash.openTool("history")
+        background: Rectangle {
+            objectName: "latestRunCard"; radius: 20; color: t.surface; border.color: recent.hovered || recent.visualFocus ? t.accent : t.line
+        }
+        Icon {x:26;y:30;name:"history";color:t.accent;width:21;height:21}
+        Copy {x:56;y:25;text:recent.text;font.bold:true;font.pixelSize:19}
+        Copy {x:26;y:pair?64:56;text:hasRecord ? last.time+"  ·  "+last.status : "还没有刷取记录。";color:t.muted}
+        LuckBadge {
+            objectName: "homeLatestLuck"
+            visible: dash.hasRecord && !!rating
+            x: pair ? 26 : 220; y: pair ? 94 : 32
+            theme: dash.theme; rating: dash.last.evaluation?.total || null
+            prominent: true; labelSize: 14
+        }
         Rectangle {
-            id: recentCard
-            objectName: "latestRunCard"
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            Layout.horizontalStretchFactor: 2
-            Layout.minimumWidth: 230
-            implicitHeight: latestContent.implicitHeight + 36
-            radius: 15
-            color: page.theme.surface
-            border.color: page.theme.line
-
-            AccentGlow {
-                anchors.fill: parent
-                theme: page.theme
-                tone: page.latestRating && page.latestRating.rated ? page.latestRating.color : page.theme.accent
-                strength: !page.theme.mixedVisuals && page.latestRating && page.latestRating.rated ? .78 : 0
-                cornerRadius: recentCard.radius
-                lightY: .2
-            }
-
-            ColumnLayout {
-                id: latestContent
-                anchors.fill: parent
-                anchors.margins: 18
-                spacing: 8
-
-                RowLayout {
-                    spacing: 8
-                    Rectangle {
-                        implicitWidth: 31
-                        implicitHeight: 31
-                        radius: 8
-                        color: page.theme.wash
-                        Icon {
-                            anchors.centerIn: parent
-                            name: "history"
-                            color: page.theme.accent
-                        }
-                    }
-                    UiText {
-                        theme: page.theme
-                        text: "最近一次刷取"
-                        font.pixelSize: 16
-                        font.weight: Font.DemiBold
-                        Accessible.role: Accessible.Heading
-                    }
+            visible: pair; x: 277; y: 26; width: 1; height: 98; color: t.line
+        }
+        Repeater {
+            model: 3
+            Item {
+                required property int index
+                x: pair ? 313+index*(recent.width-435)/3 : 26+index*(recent.width-40)/3
+                y: pair ? 39 : 99
+                width: (recent.width-(pair?435:40))/3 - 10; height: 86
+                Image {
+                    visible:index>0
+                    source:index===0?"":"../assets/"+(index===1?"bookmark.png":"medal.png")
+                    width:25;height:25;y:0;mipmap:true
                 }
-                UiText {
-                    theme: page.theme
-                    text: page.hasRecord ? page.latest.time + " · " + page.latest.status : "还没有刷取记录。"
-                    color: theme.muted
-                    font.pixelSize: 13
-                    wrapMode: Text.Wrap
-                    Layout.fillWidth: true
-                    Layout.bottomMargin: 3
-                }
-                RowLayout {
-                    objectName: "homeLatestLuck"
-                    visible: !!page.latestRating
-                    Layout.fillWidth: true
-                    spacing: 8
-                    UiText {
-                        theme: page.theme
-                        text: "综合运势"
-                        color: theme.muted
-                        font.pixelSize: 13
-                        Layout.fillWidth: true
-                    }
-                    LuckBadge {
-                        theme: page.theme
-                        rating: page.latestRating
-                        prominent: true
-                    }
-                }
-                UiText {
-                    theme: page.theme
-                    text: page.latestRating ? page.latestRating.gate || "" : ""
-                    visible: text.length > 0
-                    color: theme.muted
-                    font.pixelSize: 12
-                    Layout.alignment: Qt.AlignRight
-                }
-                Repeater {
-                    model: page.hasRecord ? [
-                        { label: "刷新次数", value: page.latest.refreshes, icon: "", unit: "次" },
-                        { label: "誓约书签", value: page.latest.bookmarks, icon: "bookmark", unit: "抽" },
-                        { label: "神秘奖牌", value: page.latest.medals, icon: "medal", unit: "抽" }
-                    ] : []
-                    delegate: ColumnLayout {
-                        required property var modelData
-                        Layout.fillWidth: true
-                        spacing: 5
-                        RowLayout {
-                            Layout.fillWidth: true
-                            CurrencyIcon { name: modelData.icon; visible: name.length > 0 }
-                            UiText {
-                                theme: page.theme
-                                text: modelData.label
-                                color: theme.muted
-                                Layout.fillWidth: true
-                            }
-                            UiText {
-                                theme: page.theme
-                                text: Number(modelData.value).toLocaleString(Qt.locale("zh_CN"), "f", 0)
-                                font.family: "Segoe UI"
-                                font.pixelSize: 24
-                                font.weight: Font.DemiBold
-                            }
-                            UiText {
-                                theme: page.theme
-                                text: modelData.unit
-                                font.pixelSize: 12
-                                color: theme.muted
-                            }
-                        }
-                        Rectangle {
-                            color: page.theme.line
-                            implicitHeight: 1
-                            Layout.fillWidth: true
-                        }
-                    }
-                }
-                Item { Layout.fillHeight: true }
-                ActionButton {
-                    objectName: "homeHistoryButton"
-                    theme: page.theme
-                    appearance: "link"
-                    text: "查看刷取历史"
-                    endGlyph: "arrow"
-                    onClicked: page.openTool("history")
+                Copy {x:index===0?0:31;y:2;color:t.muted;text:["刷新次数","誓约书签","神秘奖牌"][index]}
+                Row {
+                    y:30;spacing:6
+                    Copy {font.pixelSize:pair?30:24;font.bold:true;text:dash.hasRecord ? [last.refreshes,last.bookmarks,last.medals][index] : "—"; width:Math.min(implicitWidth,parent.parent.width-26);fontSizeMode:Text.HorizontalFit;minimumPixelSize:14}
+                    Copy {y:pair?14:10;text:index===0?"次":"抽";color:t.muted}
                 }
             }
+        }
+        Row {
+            x:recent.width-115;y:pair?64:32;spacing:6
+            Copy {text:"查看历史";color:t.accent;font.bold:true}
+            Icon {name:"arrow";color:t.accent;anchors.verticalCenter:parent.verticalCenter}
         }
     }
 }

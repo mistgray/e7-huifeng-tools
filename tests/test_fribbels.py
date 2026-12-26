@@ -352,6 +352,7 @@ try {
             with self.assertRaisesRegex(GearExportPending, 'result wait expired') as caught:
                 scan_equipment({}, self.exe, Event(), lambda _: None, output_directory=self.root)
         self.assertEqual(caught.exception.pending.directory, self.root)
+        device.return_value.launch_game.assert_called_once_with(timeout=90)
         self.assertIs(caught.exception.pending.scanner, scanner.return_value)
         scanner.return_value.export.assert_called_once()
         scanner.return_value.cancel.assert_not_called()

@@ -18,6 +18,11 @@ Item {
         folderButton.forceActiveFocus(Qt.TabFocusReason)
     }
 
+    function stopPointerScroll() {
+        if (logScroll.moving)
+            logScroll.cancelFlick()
+    }
+
     function scheduleRender() {
         if (page.visible && !renderTimer.running)
             renderTimer.start()
@@ -112,7 +117,7 @@ Item {
 
             PageHeading {
                 theme: page.theme
-                title: "控制台"
+                title: "运行日志"
                 summary: page.logs.dropped > 0 ? "另有 " + page.logs.dropped + " 条见日志文件" : ""
                 Layout.alignment: Qt.AlignTop
             }

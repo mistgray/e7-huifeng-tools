@@ -11,8 +11,9 @@ from bot.fribbels_environment import inspect_environment
 from bot.fribbels_installers import inspect_cached_installers
 from bot.gear_scan import GearScanError
 from bot.mumu import MuMuError
+from bot.progress import Progress
 from bot.process import ProcessCancelled
-from bot.title import ResourcePatchUnavailable
+from bot.title import ResourcePatchUnavailable, ServerMaintenance
 
 from .bookmarks import acquire_device_task_lock
 
@@ -63,16 +64,22 @@ class GearScanWorker(QThread):
         lock = None
         log_path = None
 
+        def on_progress(event, detail=""):
+            if event == Progress.SCAN_CLEANUP:
+                self.updated.emit({"detail": detail})
+            elif event == Progress.PATCH:
+                self.updated.emit({"status": detail})
+            elif event == Progress.PATCH_DONE:
+                self.updated.emit({"status": "正在继续游戏启动"})
+            elif event in (Progress.DEVICE_START, Progress.DEVICE_RETRY):
+                self.updated.emit({"status": "正在启动 MuMu"})
+            elif event == Progress.ADB_WAIT:
+                self.updated.emit({"status": "正在等待 MuMu ADB 就绪"})
+            elif event == Progress.SCAN_START:
+                self.updated.emit({"status": STEPS[GearScanStage.STARTING_SCAN]})
+
         def log(message):
             self.logLine.emit("装备获取", message)
-            if message.startswith("正在收尾"):
-                self.updated.emit({"detail": message})
-            elif message.startswith(("[device] 启动 MuMu 实例", "[device] 正在重试启动 MuMu 实例")):
-                self.updated.emit({"status": "正在启动 MuMu"})
-            elif message.startswith("[device] 正在等待 MuMu ADB 就绪"):
-                self.updated.emit({"status": "正在等待 MuMu ADB 就绪"})
-            elif message.startswith("正在启动 Fribbels 扫描"):
-                self.updated.emit({"status": STEPS[GearScanStage.STARTING_SCAN]})
             if log_path is None:
                 return
             try:
@@ -105,7 +112,8 @@ class GearScanWorker(QThread):
             if self.pending_export is None:
                 path, count = scan_equipment(
                     self.config, self.executable, self.stop_event, log,
-                    progress=stage_changed, fribbels_ready=fribbels_ready, output_directory=directory,
+                    progress=stage_changed, on_progress=on_progress, fribbels_ready=fribbels_ready,
+                    output_directory=directory,
                 )
             else:
                 stage_changed(GearScanStage.SAVING)
@@ -126,7 +134,7 @@ class GearScanWorker(QThread):
             self.result = {"status": "无法继续导出", "detail": str(error), "outcome": "failed"}
         except BotStopped as error:
             self.result = {"status": "装备获取已取消", "detail": str(error) or "已结束本次操作。", "outcome": "stopped"}
-        except (GearScanError, MuMuError, ResourcePatchUnavailable, OSError) as error:
+        except (GearScanError, MuMuError, ResourcePatchUnavailable, ServerMaintenance, OSError) as error:
             label = "装备获取已取消" if self.stop_event.is_set() else "未能获取装备"
             outcome = "stopped" if self.stop_event.is_set() else "failed"
             if self.pending_export is not None and outcome == "failed":

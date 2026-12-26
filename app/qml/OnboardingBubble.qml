@@ -18,7 +18,7 @@ Rectangle {
     readonly property real offsetY: (1 - reveal) * travelY
     signal illustrationRequested()
     objectName: "onboardingDialog"
-    implicitWidth: entry?.settingsPanel ? 338 : 405
+    implicitWidth: 405
     implicitHeight: body.implicitHeight + 32
     radius: 16
     color: theme.surface
@@ -27,6 +27,15 @@ Rectangle {
     transform: Translate {
         x: bubble.shakeX
         y: bubble.offsetY
+    }
+
+    CountdownTimer {
+        id: advanceCountdown
+        readonly property int waitSeconds: bubble.visible ? bubble.entry?.waitSeconds || 0 : 0
+        onWaitSecondsChanged: {
+            prepare(waitSeconds)
+            begin()
+        }
     }
 
     function showCue(continuing, downward) {
@@ -101,7 +110,6 @@ Rectangle {
             ActionButton {
                 objectName: "guidePause"
                 theme: bubble.theme
-                visible: !bubble.entry?.settingsPanel
                 glyph: "close"
                 appearance: "link"
                 implicitHeight: 25
@@ -155,18 +163,33 @@ Rectangle {
                 UiText {
                     objectName: "guideDetail"
                     theme: bubble.theme
-                    text: bubble.entry?.action === "verifySetup" && bubble.guide.setupFeedback
-                        ? bubble.guide.setupFeedback : bubble.entry?.detail || ""
+                    text: bubble.entry?.detail || ""
                     Layout.fillWidth: true
-                    Layout.minimumHeight: bubble.entry?.action === "verifySetup" ? 52 : 0
                     wrapMode: Text.Wrap
                     color: theme.muted
                     font.pixelSize: 13
                     lineHeight: 1.13
                 }
+                UiText {
+                    objectName: "guideWarning"
+                    theme: bubble.theme
+                    text: bubble.entry?.warning || ""
+                    visible: text.length > 0
+                    color: theme.danger
+                    font.pixelSize: 13
+                    font.weight: Font.DemiBold
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
+                }
             }
         }
 
+        Row {
+            visible: bubble.entry?.chapter === "gear" && bubble.entry?.action === "settings"
+            spacing: 10
+            Image { source: "../assets/onboarding/fribbels.png"; width: 28; height: 28; mipmap: true }
+            UiText { theme: bubble.theme; text: "FribbelsE7Optimizer.exe"; anchors.verticalCenter: parent.verticalCenter }
+        }
         ActionButton {
             id: screenshot
             objectName: "guideIllustration"
@@ -247,29 +270,10 @@ Rectangle {
                 theme: bubble.theme
                 appearance: "primary"
                 implicitHeight: 32
-                text: bubble.entry ? bubble.entry.primary : ""
-                onClicked: {
-                    if (bubble.guide.act(bubble.entry.action, bubble.entry.chapter) === false)
-                        bubble.showCue(true, true)
-                }
-            }
-            ActionButton {
-                objectName: "guideSetupSecondary"
-                theme: bubble.theme
-                visible: !!bubble.entry?.secondary
-                appearance: "link"
-                implicitHeight: 32
-                text: bubble.entry?.secondary || ""
-                onClicked: bubble.guide.act(bubble.entry.secondaryAction, bubble.entry.chapter)
-            }
-            ActionButton {
-                objectName: "guideReplaySetup"
-                theme: bubble.theme
-                visible: bubble.entry?.action === "verifySetup"
-                appearance: "link"
-                text: "重看配置教程"
-                implicitHeight: 32
-                onClicked: bubble.guide.act("replaySetup", bubble.entry.chapter)
+                enabled: advanceCountdown.secondsRemaining === 0
+                text: (bubble.entry?.primary || "") + (advanceCountdown.secondsRemaining > 0
+                    ? "（" + advanceCountdown.secondsRemaining + " 秒）" : "")
+                onClicked: bubble.guide.act(bubble.entry.action, bubble.entry.chapter)
             }
             Item { Layout.fillWidth: true }
         }

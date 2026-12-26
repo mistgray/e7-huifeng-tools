@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from itertools import islice
 import logging
+import os
 from pathlib import Path
 from uuid import uuid4
 
@@ -52,7 +53,7 @@ class ConsoleController(QObject):
         super().__init__(parent)
         self._folder = Path(root).resolve() / "logs"
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        self._path = self._folder / f"toolbox-{stamp}-{uuid4().hex[:8]}.log"
+        self._path = self._folder / f"toolbox-{stamp}-p{os.getpid()}-{uuid4().hex[:8]}.log"
         self._lines = deque(maxlen=MAX_VISIBLE_ENTRIES)
         self._count = 0
         self._write_error = ""
@@ -144,7 +145,7 @@ class ConsoleController(QObject):
             with self._path.open("a", encoding="utf-8", errors="backslashreplace") as stream:
                 stream.write(f"[{stamp.isoformat(timespec='milliseconds')}] [{source}] {message}\n")
         except OSError:
-            error = "本次日志有内容未能保存，仍可在控制台查看。"
+            error = "本次日志有内容未能保存，仍可在运行日志查看。"
             if self._write_error != error:
                 self._write_error = error
                 self.statusChanged.emit()

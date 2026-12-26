@@ -8,24 +8,38 @@ Item {
     required property var toolbox
     required property real viewportHeight
     property bool showGuideExample: false
+    property bool scoresAvailable: true
+    property string recordActionError: ""
     readonly property var info: toolbox.historyInfo
     readonly property var totals: info.summary
     readonly property var recent: info.overview.recent
     readonly property var dropRates: toolbox.dropRates
     readonly property bool compact: width < 780
+    readonly property bool sectionMoving: sectionContent.moving
     readonly property point viewPosition: Qt.point(records.contentY - records.originY, overview.contentY)
     signal openRecord(var record, int index)
+    signal scoresRequested(bool keyboardFocus)
 
     implicitHeight: Math.max(viewportHeight, content.implicitHeight)
 
     function focusFirst() { includeToggle.forceActiveFocus(Qt.TabFocusReason) }
+    function focusSectionTab() { tabs.focusActive() }
+    function revealSection(direction) { sectionContent.enter(direction) }
     function countText(value) { return Number(value).toLocaleString(Qt.locale("zh_CN"), "f", 0) }
+
+    function stopPointerScroll() {
+        if (records.moving)
+            records.cancelFlick()
+        if (overview.moving)
+            overview.cancelFlick()
+    }
 
     function restorePosition(position, index, record) {
         records.forceLayout()
         records.contentY = records.originY + Math.max(0, Math.min(position.x, records.contentHeight - records.height))
         overview.contentY = Math.max(0, Math.min(position.y, overview.contentHeight - overview.height))
-        if (index >= 0 && toolbox.history[index] && toolbox.history[index].sort_at === record.sort_at) {
+        if (index >= 0 && toolbox.history[index]
+                && (record.id ? toolbox.history[index].id === record.id : toolbox.history[index].sort_at === record.sort_at)) {
             records.positionViewAtIndex(index, ListView.Contain)
             const row = records.itemAtIndex(index)
             if (row)
@@ -47,6 +61,63 @@ Item {
                                                       y + control.height - overview.height + 6))
     }
 
+    HistoryRecordMenu {
+        id: recordMenu
+        objectName: "historyRecordMenu"
+        theme: page.theme
+
+        MenuItem {
+            id: pinItem
+            objectName: "pinHistoryRecord"
+            text: recordMenu.record?.pinned ? "取消置顶" : "置顶"
+            contentItem: UiText {
+                theme: page.theme
+                text: pinItem.text
+                verticalAlignment: Text.AlignVCenter
+            }
+            background: Rectangle {
+                radius: 5
+                color: pinItem.highlighted ? page.theme.raised : "transparent"
+            }
+            onTriggered: {
+                const record = recordMenu.record
+                page.recordActionError = page.toolbox.pinHistoryRecord(record.id, !record.pinned)
+            }
+        }
+        MenuItem {
+            id: selectItem
+            objectName: "selectManyHistoryRecords"
+            text: "多选"
+            contentItem: UiText { theme: page.theme; text: selectItem.text; verticalAlignment: Text.AlignVCenter }
+            background: Rectangle { radius: 5; color: selectItem.highlighted ? page.theme.raised : "transparent" }
+            onTriggered: selection.start(recordMenu.record.id)
+        }
+        MenuItem {
+            id: deleteItem
+            objectName: "deleteHistoryRecord"
+            text: "删除"
+            enabled: !page.toolbox.busy
+            contentItem: UiText {
+                theme: page.theme
+                text: deleteItem.text
+                color: deleteItem.enabled ? page.theme.danger : page.theme.muted
+                verticalAlignment: Text.AlignVCenter
+            }
+            background: Rectangle {
+                radius: 5
+                color: deleteItem.highlighted ? page.theme.dangerWash : "transparent"
+            }
+            onTriggered: page.recordActionError = cleanup.reviewRecord(recordMenu.record)
+        }
+    }
+
+    CleanupDialog {
+        id: cleanup
+        theme: page.theme
+        toolbox: page.toolbox
+        onRecordsDeleted: selection.clear()
+    }
+
     ColumnLayout {
         id: content
         anchors.fill: parent
@@ -57,8 +128,18 @@ Item {
             spacing: 10
             PageHeading {
                 theme: page.theme
-                title: "刷取历史"
+                title: "历史记录"
                 summary: ""
+            }
+            HistorySectionSwitch {
+                id: tabs
+                theme: page.theme
+                section: "bookmarks"
+                scoresAvailable: page.scoresAvailable
+                onRequested: (section, keyboardFocus) => {
+                    if (section === "scores")
+                        page.scoresRequested(keyboardFocus)
+                }
             }
             Item { Layout.fillWidth: true }
             HistoryToggle {
@@ -79,25 +160,28 @@ Item {
         }
 
         RowLayout {
-            visible: page.info.error.length > 0
+            visible: page.info.error.length > 0 || page.recordActionError.length > 0
             Layout.fillWidth: true
             UiText {
                 objectName: "historyError"
                 theme: page.theme
-                text: page.info.error
+                text: page.recordActionError || page.info.error
                 color: theme.danger
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
                 Accessible.role: Accessible.AlertMessage
             }
             ActionButton {
+                visible: page.info.error.length > 0
                 theme: page.theme
                 text: page.info.pending ? "重新保存" : "重新读取"
                 onClicked: page.toolbox.showHistoryPage(page.info.page)
             }
         }
 
-        RowLayout {
+        HistoryContent {
+            id: sectionContent
+            theme: page.theme
             Layout.fillWidth: true
             Layout.fillHeight: true
             spacing: page.compact ? 12 : 18
@@ -145,6 +229,14 @@ Item {
                         color: theme.muted
                         Layout.leftMargin: 4
                         font.pixelSize: 12
+                    }
+
+                    HistorySelectionBar {
+                        id: selection
+                        theme: page.theme
+                        busy: page.toolbox.busy
+                        Layout.fillWidth: true
+                        onDeleteRequested: keys => page.recordActionError = cleanup.reviewMany("history", keys)
                     }
 
                     Rectangle {
@@ -199,7 +291,7 @@ Item {
                         onModelChanged: positionViewAtBeginning()
                         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-                        delegate: ActionButton {
+                        delegate: HistoryRecordRow {
                             id: row
                             required property var modelData
                             required property int index
@@ -208,30 +300,40 @@ Item {
 
                             objectName: "historyRecord" + index
                             theme: page.theme
-                            appearance: "plain"
+                            selected: selection.active && selection.keys.includes(modelData.id)
                             width: records.width - (records.contentHeight > records.height ? 7 : 0)
-                            implicitHeight: 73
-                            leftPadding: 5
-                            rightPadding: 5
                             Accessible.name: modelData.label + "，" + modelData.time + "，"
                                              + modelData.status + "，刷新 " + modelData.refreshes
                                              + " 次，书签 " + modelData.bookmarks + " 抽，奖牌 " + modelData.medals + " 抽"
-                            onClicked: page.openRecord(modelData, index)
-                            onActiveFocusChanged: if (activeFocus) records.positionViewAtIndex(index, ListView.Contain)
+                            onClicked: selection.active ? selection.toggle(modelData.id) : page.openRecord(modelData, index)
+                            onVisualFocusChanged: if (visualFocus) records.positionViewAtIndex(index, ListView.Contain)
 
                             contentItem: ColumnLayout {
                                 spacing: 2
-                                scale: row.feedbackScale
-                                transform: Translate { y: row.feedbackOffset }
 
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: 4
+                                    HistoryToggle {
+                                        visible: selection.active && !!row.modelData.id
+                                        theme: page.theme
+                                        padding: 1
+                                        checked: row.selected
+                                        Accessible.name: "选择这条刷取记录"
+                                        onToggled: selection.toggle(row.modelData.id)
+                                    }
+                                    Icon {
+                                        name: "pin"
+                                        color: page.theme.accent
+                                        visible: !!row.modelData.pinned
+                                        Layout.preferredWidth: 14
+                                        Layout.preferredHeight: 14
+                                    }
                                     UiText {
                                         theme: page.theme
                                         text: row.modelData.time
                                         color: theme.muted
-                                        font.pixelSize: 11
+                                        font.pixelSize: 12
                                         elide: Text.ElideRight
                                         Layout.fillWidth: true
                                     }
@@ -239,7 +341,7 @@ Item {
                                         theme: page.theme
                                         text: row.modelData.status
                                         color: text === "已完成" ? theme.success : theme.muted
-                                        font.pixelSize: 11
+                                        font.pixelSize: 12
                                     }
                                 }
                                 RowLayout {
@@ -248,16 +350,31 @@ Item {
                                     UiText {
                                         theme: page.theme
                                         text: page.countText(row.modelData.refreshes) + " 刷"
-                                        font.pixelSize: 15
+                                        font.pixelSize: 17
                                         font.weight: Font.DemiBold
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        elide: Text.ElideRight
                                     }
-                                    Item { Layout.fillWidth: true }
-                                    CurrencyIcon { name: "bookmark"; size: 14 }
-                                    UiText { theme: page.theme; text: page.countText(row.modelData.bookmarks); font.pixelSize: 12 }
-                                    CurrencyIcon { name: "medal"; size: 14 }
-                                    UiText { theme: page.theme; text: page.countText(row.modelData.medals); font.pixelSize: 12 }
+                                    CurrencyIcon { name: "bookmark"; size: 16 }
+                                    UiText {
+                                        theme: page.theme
+                                        text: page.countText(row.modelData.bookmarks)
+                                        font.pixelSize: 13
+                                        Layout.maximumWidth: page.compact ? 42 : 55
+                                        elide: Text.ElideRight
+                                    }
+                                    CurrencyIcon { name: "medal"; size: 16 }
+                                    UiText {
+                                        theme: page.theme
+                                        text: page.countText(row.modelData.medals)
+                                        font.pixelSize: 13
+                                        Layout.maximumWidth: page.compact ? 42 : 55
+                                        elide: Text.ElideRight
+                                    }
                                 }
                                 RowLayout {
+                                    id: ratingRow
                                     Layout.fillWidth: true
                                     spacing: 4
                                     LuckBadge {
@@ -265,7 +382,11 @@ Item {
                                         theme: page.theme
                                         rating: row.rating
                                         compact: true
+                                        labelSize: 12
                                         sweepEnabled: false
+                                        Layout.maximumWidth: Math.max(0, ratingRow.width - ratingRow.spacing
+                                            - (simulationLabel.visible ? simulationLabel.implicitWidth + ratingRow.spacing : 0)
+                                            - (more.visible ? more.implicitWidth + ratingRow.spacing : 0))
                                     }
                                     UiText {
                                         visible: !page.theme.mixedVisuals || !row.rated
@@ -273,7 +394,7 @@ Item {
                                         text: row.rated ? row.rating.tier + " " + row.rating.percentile
                                             : "样本过少"
                                         color: row.rated ? Qt.tint(theme.ink, Qt.alpha(row.rating.color, 0.62)) : theme.muted
-                                        font.pixelSize: 11
+                                        font.pixelSize: 12
                                         Layout.fillWidth: true
                                         elide: Text.ElideRight
                                     }
@@ -282,23 +403,29 @@ Item {
                                         Layout.fillWidth: true
                                     }
                                     UiText {
+                                        id: simulationLabel
                                         theme: page.theme
                                         visible: row.modelData.mode === "simulation"
                                         text: "模拟"
                                         color: theme.accent
-                                        font.pixelSize: 11
+                                        font.pixelSize: 12
                                     }
-                                    Icon {
-                                        name: "arrow"
-                                        color: row.hovering ? page.theme.accent : page.theme.muted
+                                    ActionButton {
+                                        id: more
+                                        objectName: "historyRecordMore" + row.index
+                                        theme: page.theme
+                                        visible: !selection.active && !!row.modelData.id
+                                            && typeof page.toolbox.pinHistoryRecord === "function"
+                                        appearance: "link"
+                                        glyph: "more"
+                                        selected: recordMenu.expanded && recordMenu.parent === more
+                                        implicitWidth: 24
+                                        implicitHeight: 21
+                                        padding: 0
+                                        Accessible.name: "刷取记录更多操作"
+                                        onClicked: recordMenu.toggle(more, row.modelData)
                                     }
                                 }
-                            }
-                            Rectangle {
-                                anchors.bottom: parent.bottom
-                                width: parent.width
-                                height: 1
-                                color: page.theme.line
                             }
                         }
                     }
@@ -424,7 +551,7 @@ Item {
                                 HistoryRating {
                                     objectName: "historyRecentLuck"
                                     theme: page.theme
-                                    title: "近期运势"
+                                    title: "最近 " + page.info.recentWindow + " 刷"
                                     rating: page.recent.evaluation ? page.recent.evaluation.total : null
                                     context: page.recent.refreshes
                                         ? page.countText(page.recent.refreshes) + " 刷 · 书签 " + page.recent.bookmarks
@@ -537,6 +664,7 @@ Item {
                         objectName: "historyLuckChart"
                         theme: page.theme
                         points: page.info.overview.trend
+                        recentWindow: page.info.recentWindow
                         plotHeight: page.compact ? 150 : 167
                         Layout.fillWidth: true
                     }

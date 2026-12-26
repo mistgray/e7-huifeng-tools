@@ -6,7 +6,8 @@ from threading import Event
 from PySide6.QtCore import QLockFile, QThread, Signal
 
 from bot import paths
-from bot.bot import BookmarkBot, BotStopped, NETWORK_PAGES, PAGE_LABELS
+from bot.bot import BookmarkBot, BotStopped
+from bot.progress import Progress
 from bot.device import Device
 from bot.history import evaluate, record_evaluation
 from bot.luck import fmt_pct
@@ -17,8 +18,18 @@ from bot.records import DataStore
 END_LABELS = {
     "completed": "已完成", "stopped": "已停止", "failed": "刷取失败", "interrupted": "异常中断",
 }
-SLOW_RESPONSE_PREFIX = "[!] 游戏响应较慢，继续等待"
-NETWORK_PAGE_LABELS = {PAGE_LABELS[page] for page in NETWORK_PAGES}
+BOOKMARK_STATUS = {
+    Progress.GAME_START: "正在启动第七史诗",
+    Progress.GAME_RESTART: "正在重启第七史诗",
+    Progress.PATCH_DONE: "正在继续游戏启动",
+    Progress.NETWORK_WAIT: "等待游戏网络重连",
+    Progress.NETWORK_RETRY: "正在重连游戏",
+    Progress.ADB_RECONNECT: "正在重连 MuMu ADB",
+    Progress.DEVICE_RETRY: "正在重试启动 MuMu · 1/1",
+    Progress.FAST_CHECK: "正在核对天空石余额",
+    Progress.FAST_RECHECK: "原生截图读不清天空石余额，正在用 ADB 截图复核",
+    Progress.FAST_VERIFIED: "已用 ADB 核对天空石余额，继续快速刷取",
+}
 
 
 def acquire_device_task_lock(bookmark_root):
@@ -154,35 +165,22 @@ class BookmarkWorker(QThread):
 
     def _on_log(self, line):
         self.logLine.emit("刷取", line)
-        # ResponseWait reports this only when it extends past the brief wait.
-        if line.startswith(SLOW_RESPONSE_PREFIX):
-            self._stage("响应较慢 · 等待" + line[len(SLOW_RESPONSE_PREFIX):])
-        elif line.startswith(("[boot] 游戏未在前台", "[boot] 游戏仍在启动")):
-            self._stage("正在启动第七史诗")
-        elif line.startswith("[boot] 游戏启动引导已完成"):
+
+    def _on_progress(self, event, detail=""):
+        if event == Progress.SLOW_RESPONSE:
+            self._stage("响应较慢 · 等待" + detail)
+        elif event == Progress.PATCH:
+            self._stage(detail)
+        elif event == Progress.SHOP:
             self._stage(self._opening_shop_status())
-        elif line.startswith("[boot] 恢复失败, 正在重启游戏"):
-            self._stage("正在重启第七史诗")
-        elif line.startswith("[network] 尚未识别到可点击重试提示"):
-            self._stage("等待游戏网络重连")
-        elif line.startswith(("[network] 已点击网络重试", "[network] 服务器连接已中断")):
-            self._stage("正在重连游戏")
-        elif line.startswith("[device] 正在重新连接模拟器"):
-            self._stage("正在重连 MuMu ADB")
-        elif line.startswith("[device] 正在重试启动 MuMu"):
-            self._stage("正在重试启动 MuMu · 1/1")
-        elif line.startswith("[nav] 恢复商店："):
-            if line.removeprefix("[nav] 恢复商店：") not in NETWORK_PAGE_LABELS:
-                self._stage(self._opening_shop_status())
-        elif line.startswith("[nav] 进入秘密商店 ("):
-            self._stage(self._opening_shop_status())
-        elif line.startswith("[fast] "):
-            self._stage(line.removeprefix("[fast] "))
-        elif line.startswith("[ok] 商店与天空石数量已核对"):
-            self._stage("正在刷取秘密商店")
-        elif line.startswith("[!] 快速刷取") and "本局使用普通模式" in line:
+        elif event == Progress.FAST_RESUMED:
+            self._using_ordinary_fallback = False
+            self._stage(self._running_status())
+        elif event == Progress.FAST_DISABLED:
             self._using_ordinary_fallback = True
             self._stage("快刷未就绪 · 改用普通模式")
+        elif event in BOOKMARK_STATUS:
+            self._stage(BOOKMARK_STATUS[event])
 
     def _confirmed(self, amounts):
         progress = {**amounts, "status": self._running_status()}
@@ -201,12 +199,13 @@ class BookmarkWorker(QThread):
             self._check_stop()
             lock = acquire_device_task_lock(self.data_root)
 
-            device = Device(index=request.index, mumu_dir=request.directory, log=self._on_log)
-            device.stop_event = self.stop_event
+            device = Device(index=request.index, mumu_dir=request.directory, log=self._on_log,
+                            stop_event=self.stop_event)
             self._check_stop()
             store = DataStore(self.data_root)
             session = store.start_run("real", request.target, "toolbox", sink=self._on_log)
             device.log = session.log
+            device.on_progress = self._on_progress
             if not device.is_running():
                 self._check_stop()
                 self._stage("正在启动 MuMu")
@@ -219,7 +218,7 @@ class BookmarkWorker(QThread):
                 self._check_stop()
                 raise MuMuError("MuMu 已启动，但 ADB 在等待时间内仍未就绪。请查看本次日志。", "连接失败")
             self._check_stop()
-            self._stage(self._opening_shop_status())
+            self._stage("正在检查游戏状态")
             bot = BookmarkBot(
                 device, str(paths.points_file()),
                 cfg={
@@ -229,6 +228,7 @@ class BookmarkWorker(QThread):
                 },
                 log=session.log,
             )
+            bot.on_progress = self._on_progress
             bot.on_run_ready = self._shop_ready
             bot.run()
             status, reason = bot.end_status, bot.end_reason
@@ -295,6 +295,7 @@ def _history_row(row):
     simulated = row["mode"] == "simulation"
     return {
         "label": "模拟刷取" if simulated else "秘密商店", "mode": row["mode"], "sample": False,
+        "id": row["id"], "pinned": bool(row.get("pinned_at")),
         "time": time_label(datetime.fromisoformat(row["started_at"])),
         "sort_at": datetime.fromisoformat(row["ended_at"] or row["started_at"]).timestamp(),
         "status": result_label(row["status"], row["error"]), "reason": row["error"],

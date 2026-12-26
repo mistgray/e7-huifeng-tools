@@ -2,7 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-Rectangle {
+Item {
     id: panel
     objectName: "bookmarkSetupCard"
     required property Theme theme
@@ -10,10 +10,12 @@ Rectangle {
     required property int target
     required property string customText
     required property bool fastMode
+    property real arrivalProgress: 1
+    readonly property real reveal: 1 - Math.pow(1 - Math.max(0, (arrivalProgress - .18) / .82), 3)
     readonly property var devices: panel.toolbox.deviceInfo
     readonly property var estimate: panel.toolbox.bookmarkEstimate(panel.target)
-    readonly property bool sideBySide: width >= 760
-    readonly property bool mumuConfigured: devices.directory.length > 0 && devices.selected >= 0
+    readonly property bool sideBySide: width >= 845
+    readonly property bool mumuConfigured: devices.ready === true
     readonly property bool needsConfiguration: !devices.checking && !mumuConfigured
     signal selectTarget(int target)
     signal editCustom(string value)
@@ -27,75 +29,62 @@ Rectangle {
             first.forceActiveFocus(Qt.TabFocusReason)
     }
 
-    implicitHeight: content.implicitHeight + 44
-    color: panel.theme.surface
-    border.color: panel.theme.line
-    radius: 14
-
+    implicitHeight: body.implicitHeight
+    Theme { id: ticketTheme; dark: true; animations: panel.theme.animations; effectsMode: panel.theme.effectsMode }
     ColumnLayout {
-        id: content
-        anchors.top: parent.top
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.margins: 22
-        spacing: 18
-
-        RowLayout {
-            Layout.fillWidth: true
-            UiText {
-                theme: panel.theme
-                text: "MuMu 刷取"
-                font.pixelSize: 18
-                font.weight: Font.DemiBold
-                Layout.fillWidth: true
-                Accessible.role: Accessible.Heading
-            }
-            UiText {
-                theme: panel.theme
-                text: panel.devices.selectedLabel || "尚未设置实例"
-                color: theme.muted
-                elide: Text.ElideRight
-            }
-            ActionButton {
-                objectName: "bookmarkSettingsButton"
-                theme: panel.theme
-                text: "设备设置"
-                appearance: "link"
-                endGlyph: "arrow"
-                onClicked: panel.settingsRequested()
-            }
-        }
-        UiText {
-            theme: panel.theme
-            objectName: "bookmarkGameRequirements"
-            text: "国服《第七史诗》· 1280 × 720 · 240 DPI · 咖啡馆大厅。开始前请确认 MuMu 和游戏都已更新。"
-            color: theme.muted
-            wrapMode: Text.Wrap
-            Layout.fillWidth: true
-            Layout.maximumWidth: implicitWidth
-        }
-        GridLayout {
+        id: body
+        width: parent.width
+        spacing: 12
+        Rectangle {
+            id: ticket
             objectName: "bookmarkPlanAndEstimate"
             Layout.fillWidth: true
-            Layout.topMargin: 4
-            columns: panel.sideBySide ? 2 : 1
-            columnSpacing: 30
-            rowSpacing: 22
-            ColumnLayout {
-                Layout.alignment: Qt.AlignVCenter
-                Layout.fillWidth: true
-                Layout.preferredWidth: 355
-                Layout.minimumWidth: panel.sideBySide ? 330 : 0
-                spacing: 12
-                UiText {
-                    theme: panel.theme
-                    text: "计划刷新次数"
-                    font.pixelSize: 15
-                    font.weight: Font.DemiBold
+            implicitHeight: panel.sideBySide ? 210 : 376
+            radius: 22
+            gradient: Gradient {
+                orientation: Gradient.Horizontal
+                GradientStop { position: 0; color: panel.theme.dark ? "#30234f" : "#493283" }
+                GradientStop { position: 1; color: panel.theme.dark ? "#594497" : "#7351c9" }
+            }
+            AccentGlow {
+                anchors.fill: parent; theme: ticketTheme; tone: "#ffc98c"
+                strength: 1; lightX: .86; lightY: .2; cornerRadius: 22
+            }
+            readonly property int split: Math.round(width * .423)
+            Repeater {
+                model: 2
+                Rectangle {
+                    required property int index
+                    width: 20; height: 20; radius: 10; color: panel.theme.canvas
+                    x: (panel.sideBySide ? ticket.split : index * ticket.width) - 10
+                    y: (panel.sideBySide ? index * ticket.height : 204) - 10
                 }
-                Flow {
+            }
+            Repeater {
+                model: panel.sideBySide ? 19 : 50
+                Rectangle {
+                    required property int index
+                    x: panel.sideBySide ? ticket.split : 20 + index*(ticket.width-40)/50
+                    y: panel.sideBySide ? 20 + index * 9 : 204
+                    width: panel.sideBySide ? 1 : 6; height: panel.sideBySide ? 4 : 1
+                    color: "#66ffffff"
+                }
+            }
+            Item {
+                x: panel.sideBySide && ticket.split < 390 ? 13 : 22; y: 23; width: panel.sideBySide ? ticket.split - 44 : ticket.width - 44
+                UiText { theme: ticketTheme; text: "本次计划"; font.bold: true; font.pixelSize: 16 }
+                Row {
+                    y: 22; spacing: 9
+                    UiText {
+                        theme: ticketTheme; text: panel.target || "—"; color: "white"
+                        fontSizeMode: Text.HorizontalFit; minimumPixelSize: 20; width:Math.min(implicitWidth,ticket.split-54)
+                        font.pixelSize: 56; font.bold: true
+                    }
+                    UiText { y: 38; theme: ticketTheme; text: "刷"; font.pixelSize: 18 }
+                }
+                Row {
                     objectName: "bookmarkRefreshOptions"
-                    Layout.fillWidth: true
+                    y: 119
                     spacing: 8
                     Repeater {
                         id: presets
@@ -103,7 +92,8 @@ Rectangle {
                         delegate: ActionButton {
                             required property var modelData
                             objectName: "refreshOption" + modelData
-                            theme: panel.theme
+                            width: 76
+                            theme: selected ? panel.theme : ticketTheme
                             text: modelData + " 次"
                             selected: panel.customText.length === 0 && modelData === panel.target
                             Accessible.checkable: true
@@ -137,106 +127,103 @@ Rectangle {
                         }
                     }
                 }
-                UiText {
-                    objectName: "customRefreshError"
-                    theme: panel.theme
-                    text: "请输入有效的正整数，或选择上方预设。"
-                    color: theme.danger
-                    visible: panel.target <= 0
-                    font.pixelSize: 13
-                    Layout.fillWidth: true
-                    wrapMode: Text.Wrap
-                }
             }
-            ColumnLayout {
-                Layout.fillWidth: true
-                Layout.alignment: Qt.AlignTop
-                Layout.preferredWidth: 470
-                spacing: 12
-                UiText {
-                    theme: panel.theme
-                    text: "预计获得"
-                    font.pixelSize: 15
-                    font.weight: Font.DemiBold
-                }
-                GridLayout {
-                    Layout.fillWidth: true
-                    columns: 2
-                    columnSpacing: 8
-                    uniformCellWidths: true
-                    DrawMetric {
-                        objectName: "estimate_bookmarks"
-                        theme: panel.theme
-                        currency: "bookmark"
-                        label: "誓约书签"
-                        amount: panel.estimate.bookmarks
-                        iconSize: 39
-                        numberSize: 34
-                        Layout.fillWidth: true
-                        Layout.preferredWidth: 1
-                    }
-                    DrawMetric {
-                        objectName: "estimate_medals"
-                        theme: panel.theme
-                        currency: "medal"
-                        label: "神秘奖牌"
-                        amount: panel.estimate.medals
-                        iconSize: 39
-                        numberSize: 34
-                        Layout.fillWidth: true
-                        Layout.preferredWidth: 1
+            Item {
+                x: panel.sideBySide ? ticket.split + 26 : 24
+                y: panel.sideBySide ? 23 : 218
+                width: ticket.width - x - 24
+                UiText { theme: ticketTheme; text: "预计获得"; font.bold: true; font.pixelSize: 16 }
+                Repeater {
+                    model: 2
+                    Item {
+                        required property int index
+                        x: index * parent.width / 2; y: 37
+                        width: parent.width / 2
+                        CurrencyIcon {
+                            name: index ? "medal" : "bookmark"; size: 50; y: 8
+                            rotation: -9
+                            scale: 1 + .2 * (1 - panel.reveal)
+                            transform: Translate { y: 22 * (1 - panel.reveal) }
+                        }
+                        UiText {
+                            x: 58; theme: ticketTheme; text: index ? "神秘奖牌" : "誓约书签"
+                        }
+                        UiText {
+                            objectName: index ? "estimate_medals" : "estimate_bookmarks"
+                            x: 58; y: 22; width: parent.width - 60; theme: ticketTheme; color: "white"
+                            text: (panel.target ? (index ? panel.estimate.medals : panel.estimate.bookmarks) : "—") + " 抽"
+                            font.bold: true; font.pixelSize: 28; fontSizeMode: Text.HorizontalFit; minimumPixelSize: 12
+                        }
                     }
                 }
-                ShopCosts {
-                    theme: panel.theme
-                    stats: panel.estimate
-                    forecast: true
-                    Layout.fillWidth: true
-                }
+                Rectangle { y: 111; width: parent.width; height: 1; color: "#40ffffff" }
+                ShopCosts { y: 125; width: parent.width; theme: ticketTheme; stats: panel.estimate; forecast: true }
             }
+        }
+        UiText {
+            objectName: "customRefreshError"
+            theme: panel.theme; text: "请输入有效的正整数，或选择上方预设。"
+            color: theme.danger; visible: panel.target <= 0
         }
         Rectangle {
             Layout.fillWidth: true
-            implicitHeight: 1
-            color: panel.theme.line
+            implicitHeight: options.implicitHeight + 32
+            opacity: panel.reveal
+            transform: Translate { y: 12 * (1 - panel.reveal) }
+            color: panel.theme.surface; border.color: panel.theme.line; radius: 18
+            ColumnLayout {
+                id: options; x: 18; y: 16; width: parent.width - 36; spacing: 8
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    ActionButton {
+                        objectName: "bookmarkSettingsButton"
+                        theme: panel.theme; appearance: "link"; glyph: "monitor"; endGlyph: "arrow"
+                        text: panel.devices.selected < 0 ? "设备设置" : "MuMu · 实例 " + panel.devices.selected
+                        onClicked: panel.settingsRequested()
+                    }
+                    Switch {
+                        objectName: "fastBookmarkSwitch"
+                        checked: panel.fastMode
+                        text: "快速刷取（推荐）"
+                        palette.windowText: panel.theme.ink
+                        palette.dark: panel.theme.accent
+                        onToggled: panel.changeFastMode(checked)
+                    }
+                    Item { Layout.fillWidth: true }
+                    ActionButton {
+                        objectName: "openBookmarkConfirmation"
+                        theme: panel.theme
+                        text: "确认刷取"
+                        appearance: "primary"
+                        endGlyph: "arrow"
+                        enabled: !panel.devices.checking && panel.mumuConfigured && panel.target > 0
+                        onClicked: confirmation.open()
+                    }
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    UiText {
+                        theme: panel.theme
+                        objectName: "bookmarkGameRequirements"
+                        text: panel.needsConfiguration ? "MuMu 未配置完成" :
+                            "国服《第七史诗》· 1280 × 720 · 240 DPI · 咖啡馆大厅，请确认 MuMu 和游戏都已更新。"
+                        color: panel.needsConfiguration ? theme.logWarning : theme.muted
+                        font.pixelSize: 13; wrapMode: Text.Wrap; Layout.fillWidth: true
+                    }
+                    ActionButton {
+                        objectName: "bookmarkSetupRequiredButton"
+                        visible: panel.needsConfiguration; theme: panel.theme; appearance: "link"
+                        implicitHeight: 26; text: "前往设置"; onClicked: panel.settingsRequested()
+                    }
+                }
+            }
         }
-        RowLayout {
-            Layout.fillWidth: true
-            spacing: 9
-            Switch {
-                objectName: "fastBookmarkSwitch"
-                checked: panel.fastMode
-                text: "快速刷取（推荐）"
-                palette.windowText: panel.theme.ink
-                onToggled: panel.changeFastMode(checked)
-            }
-            Item { Layout.fillWidth: true; visible: !panel.needsConfiguration }
-            ActionButton {
-                objectName: "openBookmarkConfirmation"
-                theme: panel.theme
-                text: "确认刷取"
-                appearance: "primary"
-                endGlyph: "arrow"
-                enabled: !panel.devices.checking && panel.mumuConfigured && panel.target > 0
-                onClicked: confirmation.open()
-            }
-            UiText {
-                theme: panel.theme
-                visible: panel.needsConfiguration
-                text: "MuMu 未配置完成"
-                color: theme.logWarning
-                font.pixelSize: 13
-                wrapMode: Text.Wrap
-                Layout.fillWidth: true
-            }
-            ActionButton {
-                objectName: "bookmarkSetupRequiredButton"
-                theme: panel.theme
-                appearance: "link"
-                visible: panel.needsConfiguration
-                text: "前往设置"
-                onClicked: panel.settingsRequested()
-            }
+        UiText {
+            theme: panel.theme; color: theme.muted; font.pixelSize: 13
+            Layout.fillWidth: true; wrapMode: Text.Wrap
+            text: (panel.fastMode && panel.target > 0 ? "预计约 " + Math.ceil(panel.target * 3 / 60) + " 分钟  ·  " : "")
+                + "收益按书签 4% 和奖牌 1% 估算，实际掉落随机。"
         }
     }
 
@@ -292,7 +279,7 @@ Rectangle {
                 theme: confirmation.dialogTheme
                 text: "开始刷取"
                 appearance: "primary"
-                enabled: !panel.devices.checking && panel.devices.selected >= 0 && panel.target > 0
+                enabled: !panel.devices.checking && panel.mumuConfigured && panel.target > 0
                 Layout.rightMargin: 14
                 Layout.bottomMargin: 12
                 onClicked: confirmation.accept()

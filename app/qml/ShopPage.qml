@@ -10,6 +10,7 @@ ColumnLayout {
     required property string customText
     required property string simulationText
     required property bool fastMode
+    property real arrivalProgress: 1
     signal selectTarget(int target)
     signal editCustom(string value)
     signal editSimulation(string value)
@@ -28,18 +29,24 @@ ColumnLayout {
             setup.focusFirst()
     }
 
-    spacing: 20
-    PageHeading {
-        theme: page.theme
-        title: "秘密商店"
-        summary: page.toolbox.busy
-            ? (page.toolbox.run.mode === "equipment" ? "装备获取完成后可以开始刷取。" : "")
-            : "选择刷取次数并确认预计消耗。"
+    spacing: 14
+    RowLayout {
         Layout.fillWidth: true
+        PageHeading {
+            theme: page.theme
+            title: page.toolbox.busy && page.toolbox.run.mode !== "equipment" ? "正在刷取" : "秘密商店"
+            summary: page.toolbox.busy && page.toolbox.run.mode === "equipment" ? "装备获取完成后可以开始刷取。" : ""
+        }
+        Item { Layout.fillWidth: true }
+        ActionButton {
+            visible: !page.toolbox.busy; theme: page.theme; text: "刷取历史"; appearance: "link"
+            endGlyph: "arrow"; onClicked: page.historyRequested()
+        }
     }
 
     BookmarkSetup {
         id: setup
+        arrivalProgress: page.arrivalProgress
         theme: page.theme
         toolbox: page.toolbox
         target: page.target

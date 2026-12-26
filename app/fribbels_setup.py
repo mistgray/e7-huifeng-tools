@@ -148,7 +148,7 @@ class FribbelsInstallers(QObject):
     def _component_state(self, name):
         package = self._package_for(name)
         result = self._results.get(name, {})
-        return {"file": package.filename, "size": package.size, "hint": package.hint,
+        return {"file": package.filename, "size": package.size, "downloadSize": INSTALLERS[name].size, "hint": package.hint,
                 "sources": " → ".join(source for source, _ in package.sources),
                 "canInstall": name in ("Java", "Python") or (name == "Fribbels" and package is not MANUAL_FRIBBELS),
                 "prepared": self._prepared(name), **result}

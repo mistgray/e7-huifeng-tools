@@ -357,9 +357,10 @@ Item {
                 spacing: 1
 
                 UiText {
+                    objectName: "overlayGearStage"
                     theme: colors
                     text: overlay.toolbox.phase === "stopping" ? "装备获取 · 收尾中，请稍后"
-                        : "装备获取 · 第 " + overlay.gear.step + " / 5 步"
+                        : "装备获取 · 第 " + overlay.gear.step + " / " + (overlay.gear.steps || overlay.run.steps) + " 步"
                     color: colors.muted
                     font.pixelSize: 11
                 }

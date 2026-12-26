@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Shapes
 
@@ -6,11 +7,23 @@ Rectangle {
     id: chart
     required property Theme theme
     required property var points
+    property int recentWindow: 500
     property int plotHeight: 174
     property bool showSingle: true
     property bool showRecent: true
     property bool showSeriesControls: true
     property int selected: -1
+    readonly property var selectedPoint: points[selected] || null
+    readonly property var cumulativeRefreshes: {
+        let total = 0
+        // Each point marks the end of a run. The first one anchors the visible range.
+        return points.map((point, index) => {
+            if (index > 0)
+                total += point.refreshes
+            return total
+        })
+    }
+    readonly property real totalRefreshes: cumulativeRefreshes[cumulativeRefreshes.length - 1] || 0
     readonly property color singleColor: theme.dark ? "#ffc67d" : "#98601e"
     readonly property color recentColor: theme.dark ? "#c4b4ff" : "#6146ac"
     readonly property bool hasRating: points.some(point => point.single.rated || point.recent.rated)
@@ -25,8 +38,15 @@ Rectangle {
 
     onPointsChanged: selected = -1
 
+    function escapeText(text) {
+        return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    }
+
     function describe(rating) {
-        return rating.rated ? rating.tier + " " + rating.percentile : "样本过少"
+        if (!rating.rated)
+            return "样本过少"
+        const tone = Qt.tint(theme.ink, Qt.alpha(rating.color, theme.dark ? .60 : .62))
+        return `<font color="${tone}"><b>${escapeText(rating.tier)} ${escapeText(rating.percentile)}</b></font>`
     }
 
     SequentialAnimation {
@@ -92,24 +112,42 @@ Rectangle {
                 Layout.fillWidth: true
                 Accessible.role: Accessible.Heading
             }
-            HistoryToggle {
-                objectName: "historySingleSeries"
-                theme: chart.theme
-                text: "单局运势"
-                lineColor: chart.singleColor
-                dashed: true
+            RowLayout {
                 visible: chart.hasRating && chart.showSeriesControls
-                checked: chart.showSingle
-                onToggled: chart.showSingle = checked
-            }
-            HistoryToggle {
-                objectName: "historyRecentSeries"
-                theme: chart.theme
-                text: "近期运势"
-                lineColor: chart.recentColor
-                visible: chart.hasRating && chart.showSeriesControls
-                checked: chart.showRecent
-                onToggled: chart.showRecent = checked
+                spacing: 4
+                HistoryToggle {
+                    objectName: "historySingleSeries"
+                    theme: chart.theme
+                    text: "单局运势"
+                    lineColor: chart.singleColor
+                    dashed: true
+                    checked: chart.showSingle
+                    onToggled: chart.showSingle = checked
+                }
+                HistoryToggle {
+                    objectName: "historyRecentSeries"
+                    theme: chart.theme
+                    text: "阶段运势"
+                    lineColor: chart.recentColor
+                    checked: chart.showRecent
+                    onToggled: chart.showRecent = checked
+                }
+                ActionButton {
+                    objectName: "historyStageLuckHelp"
+                    readonly property string explanation: "阶段运势的每个点以对应的一局为截止，往回取近 " + chart.recentWindow
+                        + " 刷重新评分。\n它代表当时那段刷取的运气。"
+                    theme: chart.theme
+                    appearance: "link"
+                    glyph: "info"
+                    implicitWidth: 30
+                    implicitHeight: 30
+                    Accessible.name: "阶段运势说明"
+                    Accessible.description: explanation
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 250
+                    ToolTip.text: explanation
+                    onClicked: ToolTip.show(explanation, 6000)
+                }
             }
         }
 
@@ -123,22 +161,55 @@ Rectangle {
 
         Item {
             id: plot
+            property real reveal: 1
+            Component.onCompleted: if (chart.theme.animations && chart.hasRating) trace.start()
+            NumberAnimation {
+                id: trace; target: plot; property: "reveal"; from: 0; to: 1
+                duration: 840; easing.type: Easing.OutCubic
+            }
             objectName: "luckTrendPlot"
             visible: chart.hasRating
             Layout.fillWidth: true
             Layout.preferredHeight: chart.plotHeight
             readonly property int plotLeft: 41
-            readonly property int plotRight: Math.max(plotLeft + 1, width - 14)
+            readonly property int plotRight: Math.max(plotLeft + 1, width - plotLeft)
             readonly property int plotTop: 11
             readonly property int plotBottom: height - 19
-            readonly property int dateLabelY: plotBottom + (chart.theme.mixedVisuals ? 11 : 4)
-            Accessible.name: "单局与近期运势百分位走势"
+            readonly property int dateLabelY: plotBottom + (chart.theme.mixedVisuals ? 11 : 7)
+            readonly property real recentSpacing: chart.totalRefreshes > 0
+                ? (plotRight - plotLeft) * chart.recentWindow / chart.totalRefreshes : 0
+            // Keep marks distinguishable when several window intervals fit in one pixel.
+            readonly property int tickStride: recentSpacing > 0 ? Math.max(1, Math.ceil(5 / recentSpacing)) : 1
+            readonly property int labelStride: recentSpacing > 0 ? Math.max(1, Math.ceil(
+                (axisFont.advanceWidth(scaleLabel(chart.totalRefreshes)) + 10) / (recentSpacing * tickStride))) : 1
+            Accessible.name: "单局与阶段运势百分位走势"
 
-            function xAt(index) {
-                return chart.points.length === 1 ? (plotLeft + plotRight) / 2
-                    : plotLeft + (plotRight - plotLeft) * index / Math.max(1, chart.points.length - 1)
+            function xAtRefreshes(refreshes) {
+                return chart.totalRefreshes > 0
+                    ? plotLeft + (plotRight - plotLeft) * refreshes / chart.totalRefreshes : (plotLeft + plotRight) / 2
             }
+            function xAt(index) { return xAtRefreshes(chart.cumulativeRefreshes[index]) }
             function yAt(percent) { return plotBottom - (plotBottom - plotTop) * percent / 100 }
+            function scaleLabel(refreshes) { return "前 " + refreshes.toLocaleString(Qt.locale("zh_CN"), "f", 0) + " 刷" }
+
+            FontMetrics {
+                id: axisFont
+                font.family: "Microsoft YaHei UI"
+                font.pixelSize: 10
+            }
+
+            function nearestIndex(x) {
+                let closest = -1
+                let distance = Infinity
+                for (let i = 0; i < chart.points.length; ++i) {
+                    const gap = Math.abs(xAt(i) - x)
+                    if (gap < distance) {
+                        distance = gap
+                        closest = i
+                    }
+                }
+                return chart.points.length === 1 && distance > 14 ? -1 : closest
+            }
 
             function seriesPath(key) {
                 let path = ""
@@ -188,12 +259,21 @@ Rectangle {
                         color: theme.muted
                         font.pixelSize: 11
                     }
+                    UiText {
+                        objectName: "luckRightTick"
+                        theme: chart.theme
+                        x: plot.plotRight + 7
+                        y: -height / 2
+                        text: gridMark.modelData + "%"
+                        color: theme.muted
+                        font.pixelSize: 11
+                    }
                 }
             }
 
             Rectangle {
-                visible: chart.selected >= 0
-                x: plot.xAt(chart.selected)
+                visible: !!chart.selectedPoint
+                x: visible ? plot.xAt(chart.selected) : 0
                 y: plot.plotTop
                 width: 1
                 height: plot.plotBottom - plot.plotTop
@@ -202,7 +282,8 @@ Rectangle {
 
             Item {
                 objectName: "luckTrendLines"
-                anchors.fill: parent
+                height: plot.height; width: plot.width * plot.reveal
+                clip: plot.reveal < 1
                 layer.enabled: true
                 layer.samples: 4
 
@@ -241,6 +322,7 @@ Rectangle {
                     required property int index
                     required property var modelData
                     x: plot.xAt(index)
+                    visible: x <= plot.width * plot.reveal
                     TrendDot {
                         rating: marker.modelData.single
                         seriesColor: chart.singleColor
@@ -259,52 +341,125 @@ Rectangle {
             }
 
             MouseArea {
-                anchors.fill: parent
+                x: plot.plotLeft - 5
+                y: plot.plotTop - 5
+                width: plot.plotRight - plot.plotLeft + 10
+                height: plot.plotBottom - plot.plotTop + 10
                 hoverEnabled: true
                 acceptedButtons: Qt.NoButton
-                onPositionChanged: mouse => {
-                    const fraction = (mouse.x - plot.plotLeft) / (plot.plotRight - plot.plotLeft)
-                    chart.selected = Math.max(0, Math.min(chart.points.length - 1,
-                                              Math.round(fraction * (chart.points.length - 1))))
-                }
+                onEntered: chart.selected = plot.nearestIndex(x + mouseX)
+                onPositionChanged: mouse => chart.selected = plot.nearestIndex(x + mouse.x)
                 onExited: chart.selected = -1
             }
+            Rectangle {
+                objectName: "luckTrendHoverCard"
+                visible: !!chart.selectedPoint && (chart.showSingle || chart.showRecent)
+                readonly property real pointX: visible ? plot.xAt(chart.selected) : 0
+                width: Math.min(plot.plotRight - plot.plotLeft, hoverText.implicitWidth + 20)
+                height: hoverText.implicitHeight + 14
+                x: pointX + width + 10 <= plot.plotRight ? pointX + 10 : Math.max(plot.plotLeft, pointX - width - 10)
+                y: plot.plotTop + 6
+                color: chart.theme.surface
+                border.color: chart.theme.titlebarLine
+                radius: 8
+                z: 1
+                UiText {
+                    id: hoverText
+                    objectName: "luckTrendHoverText"
+                    theme: chart.theme
+                    anchors.fill: parent
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 10
+                    anchors.topMargin: 7
+                    anchors.bottomMargin: 7
+                    font.pixelSize: 12
+                    textFormat: Text.StyledText
+                    wrapMode: Text.Wrap
+                    text: {
+                        const point = chart.selectedPoint
+                        if (!point)
+                            return ""
+                        const lines = [chart.escapeText(point.time)]
+                        if (chart.showSingle)
+                            lines.push("单局运势 " + chart.describe(point.single))
+                        if (chart.showRecent)
+                            lines.push("阶段运势 " + chart.describe(point.recent))
+                        return lines.join("<br>")
+                    }
+                }
+            }
             UiText {
+                id: firstDate
+                objectName: "luckTrendFirstDate"
                 theme: chart.theme
                 x: plot.plotLeft
                 y: plot.dateLabelY
+                visible: chart.points.length > 1
                 text: chart.points.length ? chart.points[0].time : ""
                 color: theme.muted
-                font.pixelSize: 10
+                font: axisFont.font
             }
             UiText {
+                id: lastDate
+                objectName: "luckTrendLastDate"
                 theme: chart.theme
-                x: plot.plotRight - width
+                x: chart.points.length === 1 ? (plot.plotLeft + plot.plotRight - width) / 2 : plot.plotRight - width
                 y: plot.dateLabelY
-                visible: chart.points.length > 1
+                visible: chart.points.length > 0
                 text: chart.points.length ? chart.points[chart.points.length - 1].time : ""
                 color: theme.muted
-                font.pixelSize: 10
+                font: axisFont.font
+            }
+            Repeater {
+                model: plot.recentSpacing > 0 ? Math.floor(chart.totalRefreshes / (chart.recentWindow * plot.tickStride)) : 0
+                delegate: Item {
+                    id: tick
+                    objectName: "luckRecentScaleTick"
+                    required property int index
+                    readonly property real refreshesBack: (index + 1) * chart.recentWindow * plot.tickStride
+                    x: plot.xAtRefreshes(chart.totalRefreshes - refreshesBack)
+                    y: plot.plotBottom
+                    Rectangle {
+                        x: -0.5
+                        width: 1
+                        height: 5
+                        color: chart.theme.muted
+                    }
+                    UiText {
+                        theme: chart.theme
+                        x: -width / 2
+                        y: plot.dateLabelY - tick.y
+                        visible: (tick.index + 1) % plot.labelStride === 0
+                            && tick.x + x >= (firstDate.visible ? firstDate.x + firstDate.width + 8 : plot.plotLeft)
+                            && tick.x - x <= lastDate.x - 8
+                        text: plot.scaleLabel(tick.refreshesBack)
+                        color: theme.muted
+                        font: axisFont.font
+                    }
+                }
             }
         }
 
         UiText {
+            objectName: "luckTrendSummary"
             theme: chart.theme
             visible: chart.hasRating
             Layout.fillWidth: true
+            Layout.minimumHeight: chart.width < 540 ? 34 : 16
             wrapMode: Text.Wrap
             font.pixelSize: 12
             color: theme.muted
+            textFormat: Text.StyledText
             text: {
-                const point = chart.points[chart.selected]
+                const point = chart.selectedPoint
                 if (!point)
                     return "最近 " + chart.points.length + " 局 · 悬停可查看各局。"
-                const context = [point.time, point.mode === "simulation" ? "模拟" : "",
-                                 point.status === "已完成" ? "" : point.status, point.refreshes + " 刷"]
+                const context = [chart.escapeText(point.time), point.mode === "simulation" ? "模拟" : "",
+                                 point.status === "已完成" ? "" : chart.escapeText(point.status), point.refreshes + " 刷"]
                 if (chart.showSingle)
                     context.push("单局 " + chart.describe(point.single))
                 if (chart.showRecent)
-                    context.push("近 " + point.recentRefreshes + " 刷 " + chart.describe(point.recent))
+                    context.push("阶段 " + chart.describe(point.recent) + "（取样 " + point.recentRefreshes + " 刷）")
                 return context.filter(value => value).join(" · ")
             }
         }

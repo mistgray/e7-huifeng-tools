@@ -8,7 +8,7 @@ Rectangle {
     readonly property var evaluation: stats.evaluation || ({})
     readonly property var rating: evaluation.total
     readonly property bool rated: !!rating && rating.rated === true
-    readonly property bool compact: width < 740
+    readonly property bool compact: width < 850
     readonly property int padding: compact ? 14 : 20
     property real scoreReveal: 1
 
@@ -27,10 +27,9 @@ Rectangle {
 
     SequentialAnimation {
         id: scoreArrival
-        PauseAnimation { duration: panel.theme.expressive ? 100 : 40 }
         NumberAnimation {
-            target: panel; property: "scoreReveal"; to: 1; duration: panel.theme.expressive ? 310 : 170
-            easing.type: Easing.OutCubic
+            target: panel; property: "scoreReveal"; to: 1; duration: 500
+            easing.type: Easing.Linear
         }
     }
 
@@ -49,15 +48,27 @@ Rectangle {
             ColumnLayout {
                 Layout.fillWidth: true
                 Layout.alignment: Qt.AlignVCenter
-                spacing: panel.compact ? 10 : 14
+                spacing: panel.compact ? 10 : 22
 
-                UiText {
-                    theme: panel.theme
-                    text: "本次获得"
-                    font.pixelSize: 18
-                    font.weight: Font.DemiBold
-                    Accessible.role: Accessible.Heading
+                GridLayout {
+                    Layout.fillWidth: true
+                    columns: panel.width < 950 || panel.stats.refreshes > 999 ? 1 : 2
+                    columnSpacing: 26
+                    RowLayout {
+                        spacing: 10
+                        UiText { theme: panel.theme; text: "本次刷新"; font.bold: true; font.pixelSize: 16 }
+                        UiText {
+                            objectName: "settlementRefreshes"; theme: panel.theme
+                            text: Number(panel.stats.refreshes || 0).toLocaleString(Qt.locale("zh_CN"),"f",0)
+                            font.pixelSize: panel.compact ? 35 : 52; font.bold: true; color: theme.accent
+                            fontSizeMode: Text.HorizontalFit; minimumPixelSize: 20
+                            Layout.maximumWidth: panel.compact ? 240 : 360
+                        }
+                        UiText { theme: panel.theme; text: "次"; font.pixelSize: 18 }
+                    }
+                    ShopCosts { theme: panel.theme; stats: panel.stats; Layout.fillWidth: true; Layout.preferredWidth: 335 }
                 }
+                Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: panel.theme.line }
                 GridLayout {
                     Layout.fillWidth: true
                     columns: 2
@@ -73,14 +84,17 @@ Rectangle {
                             Layout.fillWidth: true
                             Layout.preferredWidth: 1
                             Layout.maximumWidth: Number.POSITIVE_INFINITY
-                            spacing: 8
+                            spacing: 16
 
                             DrawMetric {
                                 objectName: reward.modelData.key === "bookmarks" ? "settlementBookmarks" : "settlementMedals"
                                 theme: panel.theme
                                 currency: reward.modelData.icon
                                 label: reward.modelData.label
-                                amount: panel.stats[reward.modelData.key]
+                                amount: panel.stats[reward.modelData.key] ?? 0
+                                displayProgress: 1 - Math.pow(1 - panel.scoreReveal, 3)
+                                refreshes: panel.stats.refreshes || 0
+                                referenceRate: reward.modelData.key === "bookmarks" ? .04 : .01
                                 iconSize: panel.compact ? 29 : 40
                                 numberSize: panel.compact ? 32 : 43
                                 Layout.fillWidth: true
@@ -95,13 +109,14 @@ Rectangle {
                 }
             }
 
-            LuckSpotlight {
+            LuckDial {
                 objectName: "settlementRatingPanel"
                 theme: panel.theme
-                rating: panel.rating
-                compact: panel.compact
-                revealProgress: panel.scoreReveal
-                Layout.preferredWidth: panel.compact ? 187 : 260
+                total: panel.rating || null
+                progress: panel.scoreReveal
+                Layout.preferredWidth: panel.compact ? 192 : 315
+                Layout.maximumWidth: panel.compact ? 192 : 315
+                Layout.preferredHeight: panel.compact ? 208 : 290
                 Layout.fillHeight: true
             }
         }
@@ -112,11 +127,6 @@ Rectangle {
             color: panel.theme.line
         }
 
-        Metrics {
-            theme: panel.theme
-            stats: panel.stats
-            Layout.fillWidth: true
-        }
 
         UiText {
             theme: panel.theme

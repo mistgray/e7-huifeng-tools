@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import ctypes
 from ctypes import wintypes
 from datetime import datetime
@@ -17,24 +18,31 @@ from bot.luck import P_BK, P_MD
 from bot.mumu import MuMuError, installation_files
 
 from . import __version__
-from .bookmarks import BookmarkRequest, BookmarkWorker, DeviceQuery, bookmark_evaluation, read_bookmark_history, snapshot
+from .bookmarks import (
+    BookmarkRequest, BookmarkWorker, DeviceQuery, acquire_device_task_lock, bookmark_evaluation, read_bookmark_history, snapshot,
+)
 from .console import ConsoleController
 from .fribbels_setup import FribbelsInstallers
 from .gear_acquisition import FribbelsEnvironmentCheck, GearScanWorker, STEPS
 from .history import END_STATUS, PAGE_SIZE, RECENT_CHOICES, TOTAL_FIELDS, DemoHistoryStore, SimulationProgress, display_record
+from .storage import CLEANUP_TYPES, IMPORTANT_CLEANUP_TYPES, LocalStorage
 
 THEMES = ("dark", "light")
 ONBOARDING_STEPS = {
     "home": ("shopLocation", "gearLocation", "start", "done"),
     "shop": (
-        "why", "setup", "game", "gameDisplay", "gameClickEffects",
+        "why", "setup", "practiceAuto", "practice", "practiceDirectory", "practiceInstance", "practiceConfirm",
+        "game", "gameDisplay", "gameClickEffects",
         "gameLobbyMode", "gameLobbySettings", "gameCafe", "controls", "done",
     ),
-    "gear": ("why", "setup", "auto", "file", "done"),
+    "gear": ("why", "setup", "practiceAuto", "practice", "practiceIntro", "practiceProgram",
+             "practiceEnvironment", "practiceInstall", "practiceConfirm", "auto", "file", "done"),
     "history": ("done",),
 }
 REFRESH_OPTIONS = (30, 50, 100)
 DEMO_STEPS = 24
+DEMO_INTERVAL_MS = 250
+DEMO_SETTLE_MS = 540
 SKYSTONES_PER_REFRESH = 3
 # Counts and the estimated price are passed through Qt's signed int properties.
 MAX_REFRESH_COUNT = (2 ** 31 - 1) // SKYSTONES_PER_REFRESH
@@ -61,24 +69,37 @@ class DemoController(QObject):
     motionChanged = Signal()
     runChanged = Signal()
     historyChanged = Signal()
+    storageChanged = Signal()
+    equipmentFilesChanged = Signal()
+    scoreFilesChanged = Signal()
     onboardingChanged = Signal()
     settingsErrorChanged = Signal()
     devicesChanged = Signal()
     gearSettingsChanged = Signal()
     fribbelsEnvironmentChanged = Signal()
     gearExportReady = Signal(QUrl)
+    gearScoreRequested = Signal(QUrl)
+    gearScoreCancelRequested = Signal()
+    gearWindowCloseRequested = Signal(str, int)
     gearReviewRequested = Signal()
     gearStarted = Signal(str, int)
     bookmarkStarted = Signal(str, int)
     completionReady = Signal(str, str, str, arguments=["mode", "title", "detail"])
+    taskAttentionReady = Signal(str, str, str, arguments=["mode", "title", "detail"])
 
     def __init__(self, config_path, parent=None, *, console=None):
         super().__init__(parent)
         self._config_path = config_path
         self._real_root = config_path.parent / "data" / "bookmarks"
         self._console = console if console is not None else ConsoleController(self._real_root.parent, self)
+        self._storage = LocalStorage(self._real_root.parent, self._console.filename)
+        self._cleanup_plan = None
+        self._storage_message = ""
         self._console.append("工具箱", f"e7灰风工具箱 {__version__} 已启动")
         self._config = self._read_config()
+        # Keep the acknowledgment from earlier versions of the confirmation.
+        self._gear_scan_wait_complete = self._config.get("gear_scan_notice_seen") is True
+        self._gear_scoring_allowed = self._config.get("gear_scoring_allowed") is True
         saved_guides = self._config.get("onboarding_v1")
         self._onboarding_progress = {
             page: saved_guides[page] for page, steps in ONBOARDING_STEPS.items()
@@ -124,8 +145,9 @@ class DemoController(QObject):
         self._fribbels_installers.installed.connect(self._fribbels_installation_finished)
         self._fribbels_installers.changed.connect(self._recheck_after_install)
         self.runChanged.connect(self._recheck_after_install)
-        self._gear_state = {"status": "", "detail": "", "step": 0, "outcome": "", "logPath": ""}
+        self._gear_state = {"status": "", "detail": "", "step": 0, "steps": len(STEPS), "outcome": "", "logPath": ""}
         self._pending_gear_export = None
+        self._score_after_export = False
         self._run_mode = "simulation"
         self._real_stats = snapshot({})
         self._bookmark_ready = False
@@ -153,7 +175,6 @@ class DemoController(QObject):
         self._status = ""
 
         self._tick_timer = QTimer(self)
-        self._tick_timer.setInterval(650)
         self._tick_timer.timeout.connect(self._tick)
         self._stop_timer = QTimer(self)
         self._stop_timer.setSingleShot(True)
@@ -189,9 +210,40 @@ class DemoController(QObject):
             return
         self._save_onboarding({**self._onboarding_progress, page: step})
 
+    @Slot(str)
+    def replayChapter(self, chapter):
+        if chapter in ONBOARDING_STEPS:
+            self._save_onboarding({k: v for k, v in self._onboarding_progress.items() if k != chapter})
+
     @Slot()
     def resetOnboarding(self):
         self._save_onboarding({})
+
+    @Slot(result=bool)
+    def resetSetup(self):
+        if (self.busy or self._device_query is not None or self._fribbels_check is not None
+                or self._fribbels_installers.busy):
+            return False
+        # A system installer may still require a reboot even after a local reset.
+        cleared = {"mumu_dir", "mumu_index", "mumu_instances", "fribbels_exe",
+                   "fribbels_managed", "fribbels_environment", "gear_scan_notice_seen",
+                   "gear_scoring_allowed", "onboarding_v1"}
+        if not self._save_config({}, "重置失败，请检查程序目录是否可写。", remove=cleared):
+            return False
+        self._device_path = self._device_error = ""
+        self._device_index = -1
+        self._devices = []
+        self._device_location_missing = False
+        self._fribbels = self._gear_settings_error = ""
+        self._fribbels_environment = {}
+        self._fribbels_verified = self._fribbels_recheck_pending = False
+        self._gear_scan_wait_complete = self._gear_scoring_allowed = False
+        self._onboarding_progress = {}
+        self.devicesChanged.emit()
+        self.gearSettingsChanged.emit()
+        self.fribbelsEnvironmentChanged.emit()
+        self.onboardingChanged.emit()
+        return True
 
     @Slot(str, result=str)
     def onboardingSetupIssue(self, chapter):
@@ -240,8 +292,10 @@ class DemoController(QObject):
         self.themeChanged.emit()
         self._save_config({"theme": theme}, "主题未能保存，请检查程序目录是否可写。")
 
-    def _save_config(self, updates, failure_text):
+    def _save_config(self, updates, failure_text, *, remove=()):
         config = {**self._config, **updates}
+        for key in remove:
+            config.pop(key, None)
         data = (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         destination = QSaveFile(str(self._config_path))
         saved = False
@@ -253,11 +307,12 @@ class DemoController(QObject):
         if saved:
             self._config = config
         else:
-            logging.warning("Could not save theme preferences: %s", destination.errorString())
+            logging.warning("Could not save config: %s", destination.errorString())
         error = "" if saved else failure_text
         if error != self._settings_error:
             self._settings_error = error
             self.settingsErrorChanged.emit()
+        return saved
 
     @Property(bool, notify=motionChanged)
     def animationsEnabled(self):
@@ -319,7 +374,7 @@ class DemoController(QObject):
     @Property("QVariantMap", notify=runChanged)
     def run(self):
         if self._run_mode == "equipment":
-            return {**self._gear_state, "mode": "equipment", "steps": len(STEPS)}
+            return {**self._gear_state, "mode": "equipment"}
         if self._run_mode == "real":
             return {**self._real_stats, "status": self._status, "target": self._target, "mode": "real",
                     "evaluation": self._real_evaluation, "shopReady": self._bookmark_ready,
@@ -328,6 +383,7 @@ class DemoController(QObject):
         return {
             "status": self._status,
             "mode": "simulation",
+            "skipping": self._phase == "running" and self._refreshes == self._target,
             "refreshes": self._refreshes,
             "target": self._target,
             **counts,
@@ -430,15 +486,130 @@ class DemoController(QObject):
             self._save_simulation_history()
         self._load_history(page, overview=refresh_overview)
 
+    @Property(str, constant=True)
+    def version(self):
+        return __version__
+
+    @Property("QVariantList", constant=True)
+    def cleanupTypes(self):
+        return [{"key": key, "label": label, "important": key in IMPORTANT_CLEANUP_TYPES}
+                for key, label in CLEANUP_TYPES.items()]
+
+    @Property(str, notify=storageChanged)
+    def storageMessage(self):
+        return self._storage_message
+
+    def _pending_equipment_folder(self):
+        return self._pending_gear_export.directory.resolve() if self._pending_gear_export else None
+
+    @Slot("QVariantList", str, result="QVariantMap")
+    def previewCleanup(self, types, run_id):
+        return self._preview_cleanup(types, run_id=run_id)
+
+    @Slot(str, result="QVariantMap")
+    def previewScoreCleanup(self, score_id):
+        if not score_id:
+            self._cleanup_plan = None
+            return {"error": "找不到这条装备评分记录。"}
+        return self._preview_cleanup(["scores"], score_id=score_id)
+
+    @Slot(str, "QVariantList", result="QVariantMap")
+    def previewRecordCleanup(self, kind, keys):
+        if kind not in ("history", "scores") or not keys or any(not isinstance(key, str) or not key for key in keys):
+            self._cleanup_plan = None
+            return {"error": "请选择要删除的记录。"}
+        return self._preview_cleanup([kind], run_ids=keys if kind == "history" else (),
+                                     score_ids=keys if kind == "scores" else ())
+
+    def _preview_cleanup(self, types, **scope):
+        self._cleanup_plan = None
+        if self.busy:
+            return {"error": "请等当前任务结束后再清理。"}
+        try:
+            plan = self._storage.plan(types, self._pending_equipment_folder(), **scope)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            return {"error": f"无法统计清理内容。{error}"}
+        if not plan.files and not plan.records:
+            return {"error": "所选类型没有可清理的内容。"}
+        self._cleanup_plan = plan
+        return plan.summary()
+
+    @Slot(result=str)
+    def executeCleanup(self):
+        plan, self._cleanup_plan = self._cleanup_plan, None
+        if plan is None or self.busy:
+            return "请等当前任务结束后重新选择清理内容。"
+        lock = None
+        try:
+            lock = acquire_device_task_lock(self._real_root)
+            archive_lock = self._storage.score_archive.locked() if "scores" in plan.types else nullcontext()
+            with archive_lock:
+                current = self._storage.plan(plan.types, self._pending_equipment_folder(), run_ids=plan.run_ids,
+                                             score_ids=plan.score_ids)
+                # OCR can replace the metadata while the confirmation is open.
+                if plan.score_ids:
+                    changed = plan.score_groups != current.score_groups or any(
+                        info != current.files.get(file) for file, info in plan.files.items() if file.name != "score.json")
+                else:
+                    changed = plan != current
+                if changed:
+                    return "待删除的文件或记录有变化，请重新选择。"
+                cleaned, failures = self._storage.execute(current)
+        except (OSError, sqlite3.Error, MuMuError, ValueError) as error:
+            return f"清理未完成。{error}"
+        finally:
+            if lock is not None:
+                lock.unlock()
+        if plan.records and not failures:
+            self._load_history(self._history_info["page"], overview=True, latest_real=True)
+        if "exports" in plan.types:
+            self.equipmentFilesChanged.emit()
+        if "scores" in plan.types:
+            self.scoreFilesChanged.emit()
+        if failures:
+            result = f"已删除 {cleaned} 个文件，另有 {failures} 个文件删除失败。"
+            if plan.records:
+                result += "所选刷取记录仍可查看。"
+        else:
+            result = f"已删除 {cleaned} 个文件"
+            if plan.records:
+                result += f"、{len(plan.records)} 条刷取记录"
+            result += "。"
+        self._storage_message = result
+        self.storageChanged.emit()
+        return result if failures else ""
+
+    @Slot(str, bool, result=str)
+    def pinHistoryRecord(self, run_id, pinned):
+        try:
+            with self._storage.history() as store:
+                if not store.pin_history(run_id, pinned):
+                    return "找不到这条刷取记录。"
+        except (OSError, sqlite3.Error, ValueError) as error:
+            return f"未能更新置顶状态。{error}"
+        self._load_history(0 if pinned else self._history_info["page"])
+        return ""
+
     @Property("QVariantMap", notify=devicesChanged)
     def deviceInfo(self):
         return {
+            "ready": self.mumuLocationReady and self._device_index >= 0,
             "checking": self._device_query is not None, "choices": self._devices,
             "directory": self._device_path, "selected": self._device_index, "error": self._device_error,
             "locationMissing": self._device_location_missing,
             "selectedLabel": next((choice["label"] for choice in self._devices
                                    if choice["index"] == self._device_index), ""),
         }
+
+    @Property(bool, notify=devicesChanged)
+    def mumuLocationReady(self):
+        if not self._device_path or self._device_query is not None or self._device_error:
+            return False
+        try:
+            installation_files(self._device_path)
+        except MuMuError:
+            return False
+        return True
 
     @Slot()
     def discoverDevices(self):
@@ -497,7 +668,28 @@ class DemoController(QObject):
 
     @Property("QVariantMap", notify=gearSettingsChanged)
     def gearSettings(self):
-        return {"executable": self._fribbels, "error": self._gear_settings_error}
+        return {
+            "executable": self._fribbels,
+            "error": self._gear_settings_error,
+            "locationReady": fribbels_program(self._fribbels),
+            "waitComplete": self._gear_scan_wait_complete,
+            "scoreAllowed": self._gear_scoring_allowed,
+        }
+
+    @Slot()
+    def allowGearScoring(self):
+        if not self._gear_scoring_allowed:
+            self._gear_scoring_allowed = True
+            self._save_config({"gear_scoring_allowed": True}, "百里评分授权未能保存，请检查程序目录是否可写。")
+            self.gearSettingsChanged.emit()
+
+    @Slot()
+    def completeGearScanWait(self):
+        if self._gear_scan_wait_complete:
+            return
+        self._gear_scan_wait_complete = True
+        self._save_config({"gear_scan_notice_seen": True}, "装备获取确认状态未能保存，请检查程序目录是否可写。")
+        self.gearSettingsChanged.emit()
 
     @Property(QObject, constant=True)
     def fribbelsInstallers(self):
@@ -510,7 +702,8 @@ class DemoController(QObject):
         return {
             "checking": checking,
             "error": result.get("error", ""),
-            "ready": self._fribbels_ready(),
+            "verified": self._fribbels_verified,
+            "ready": self._fribbels_ready() and fribbels_program(self._fribbels),
             "restartRequired": self._fribbels_restart_required(),
             "detected": result.get("checkedExecutable", "") if not self._fribbels else "",
             "items": result.get("items") or [
@@ -535,7 +728,7 @@ class DemoController(QObject):
 
     @Slot()
     def downloadMissingFribbelsInstallers(self):
-        if not self.busy and self._fribbels_check is None:
+        if not self.busy and self._fribbels_check is None and self._fribbels_verified:
             self._fribbels_installers.download_many(self._needed_fribbels_installers())
 
     @Slot()
@@ -561,9 +754,14 @@ class DemoController(QObject):
         self._fribbels_check = None
         result = check.result
         self._fribbels_verified = bool(result.get("items")) and not result.get("error") and not check.stop_event.is_set()
+        program_changed = False
         if self._fribbels_verified:
             self._fribbels_environment = result
             updates = {"fribbels_environment": result}
+            program = result.get("checkedExecutable", "")
+            program_changed = fribbels_program(program) and Path(program) != Path(self._fribbels)
+            if program_changed:
+                updates.update(self._set_fribbels_path(program))
             if self._fribbels_restart_boot is not None and not self._fribbels_restart_required():
                 self._fribbels_restart_boot = None
                 updates["fribbels_restart_boot"] = None
@@ -573,6 +771,8 @@ class DemoController(QObject):
         if check.cached_installers is not None:
             self._fribbels_installers.apply_cache_check(check.cached_installers)
         check.deleteLater()
+        if program_changed:
+            self.gearSettingsChanged.emit()
         self.fribbelsEnvironmentChanged.emit()
 
     @Slot(str, str, bool)
@@ -632,13 +832,14 @@ class DemoController(QObject):
 
     @Slot(QUrl)
     def chooseFribbels(self, url):
-        if self.busy or self._fribbels_check is not None:
+        if self.busy or self._fribbels_check is not None or self._fribbels_installers.busy:
             return
         file = url.toLocalFile() if url.isLocalFile() else ""
         if not fribbels_program(file):
             self._gear_settings_error = "请选择已安装的 FribbelsE7Optimizer.exe。"
         else:
             self._select_fribbels(file)
+            self.checkFribbelsEnvironment()
             return
         self.gearSettingsChanged.emit()
 
@@ -647,18 +848,27 @@ class DemoController(QObject):
         if Path(file) not in (Path(self._fribbels), Path(checked)):
             self._fribbels_environment = {}
             self._fribbels_verified = False
-        self._fribbels = file
-        self._gear_settings_error = ""
-        managed = Path(file) == managed_fribbels(self._real_root.parent)
-        self._save_config({"fribbels_exe": file, "fribbels_managed": managed,
-                           "fribbels_environment": self._fribbels_environment},
-                          "Fribbels 路径未能保存，请检查程序目录。")
+        updates = self._set_fribbels_path(file)
+        updates["fribbels_environment"] = self._fribbels_environment
+        self._save_config(updates, "Fribbels 路径未能保存，请检查程序目录。")
         self.gearSettingsChanged.emit()
         self.fribbelsEnvironmentChanged.emit()
 
+    def _set_fribbels_path(self, file):
+        self._fribbels = file
+        self._gear_settings_error = ""
+        return {"fribbels_exe": file, "fribbels_managed": Path(file) == managed_fribbels(self._real_root.parent)}
+
     @Slot(result=bool)
     def startGearScan(self):
-        if (self.busy or self._device_query is not None or self._device_index < 0 or not self._device_path
+        return self._start_gear_scan(False)
+
+    @Slot(result=bool)
+    def startGearScanAndScore(self):
+        return self._gear_scoring_allowed and self._start_gear_scan(True)
+
+    def _start_gear_scan(self, score_after_export):
+        if (self.busy or not self.mumuLocationReady or self._device_index < 0 or not self._device_path
                 or self._fribbels_installers.busy or not self._fribbels_ready()):
             return False
         if not fribbels_program(self._fribbels):
@@ -672,6 +882,7 @@ class DemoController(QObject):
             return False
         config = {"mumu_index": self._device_index, "mumu_dir": self._device_path}
         self._pending_gear_export = None
+        self._score_after_export = score_after_export
         return self._run_gear_worker(GearScanWorker(config, self._fribbels, self._real_root.parent, self))
 
     @Slot(result=bool)
@@ -691,6 +902,7 @@ class DemoController(QObject):
         self._gear_state = {
             "status": "正在继续导出" if resume else "正在准备装备扫描",
             "detail": "", "step": len(STEPS) if resume else 0, "outcome": "", "logPath": "",
+            "steps": len(STEPS) + int(self._score_after_export),
         }
         self._console.append("装备获取", self._gear_state["status"])
         self.runChanged.emit()
@@ -716,18 +928,59 @@ class DemoController(QObject):
         self._pending_gear_export = worker.pending_export
         worker.deleteLater()
         self._gear_state = {**self._gear_state, **result}
-        self._phase = "finished"
+        stopping = self._phase == "stopping"
+        score_after_export = self._score_after_export and not stopping
+        if self._pending_gear_export is None:
+            self._score_after_export = False
         if result.get("outcome") == "saved":
-            self.gearExportReady.emit(QUrl.fromLocalFile(result["path"]))
+            export = QUrl.fromLocalFile(result["path"])
+            self.gearExportReady.emit(export)
+            if score_after_export:
+                self._gear_state.update(step=len(STEPS) + 1, status="正在打开百里评分", detail="", outcome="")
+                self.runChanged.emit()
+                self.gearScoreRequested.emit(export)
+                return
+            self._close_export_window()
+        self._phase = "finished"
         self.runChanged.emit()
-        if result.get("outcome") in ("pending", "stopped"):
+        outcome = result.get("outcome")
+        if outcome == "stopped" or (outcome == "pending" and stopping):
             self.gearReviewRequested.emit()
-        elif self._notify_on_completion and result.get("outcome") == "saved":
+        elif outcome in ("pending", "failed"):
+            self.taskAttentionReady.emit("equipment", result.get("status") or "未能获取装备",
+                                         result.get("detail") or "请查看装备页或本次运行日志。")
+        elif self._notify_on_completion and outcome == "saved":
             self.completionReady.emit("equipment", "装备获取已完成", f"已保存 {result['count']:,} 件装备。")
+
+    def update_gear_scoring(self, state):
+        if self._run_mode != "equipment" or not self.busy or self._gear_state["step"] != len(STEPS) + 1:
+            return
+        phase, detail = state["phase"], state["detail"]
+        if phase in ("opening", "scoring"):
+            self._gear_state.update(status=detail)
+        elif phase in ("saved", "failed", "cancelled"):
+            self._phase = "finished"
+            status = {"saved": "装备评分已完成", "failed": "未能完成装备评分", "cancelled": "装备评分已取消"}[phase]
+            outcome = "stopped" if phase == "cancelled" else phase
+            self._gear_state.update(status=status, detail=detail, outcome=outcome)
+        else:
+            return
+        self.runChanged.emit()
+        if not self.busy:
+            self._close_export_window()
+
+    def report_scoring_failure(self, detail):
+        self.taskAttentionReady.emit("score", "装备评分未完成", detail)
+
+    def _close_export_window(self):
+        window = self._gear_state.get("fribbelsWindow")
+        pid = self._gear_state.get("fribbelsPid")
+        if window and pid:
+            self.gearWindowCloseRequested.emit(window, pid)
 
     @Slot(int, bool, result=bool)
     def startBookmarks(self, target, fast):
-        if (self.busy or self._device_query is not None or self._device_index < 0
+        if (self.busy or not self.mumuLocationReady or self._device_index < 0
                 or not self._device_path or not valid_refresh_count(target)):
             return False
         self._save_config(
@@ -783,7 +1036,12 @@ class DemoController(QObject):
         self._real_evaluation = result.get("evaluation", {})
         self._load_history(0, overview=self._history_overview_ready, latest_real=True)
         self.runChanged.emit()
-        if self._notify_on_completion and self._status == "已完成":
+        reason = result.get("reason")
+        if reason or self._status not in ("已完成", "已停止"):
+            title = {"已停止": "刷取已停止", "待核实": "刷取结果待核实", "记录异常": "刷取记录异常"}.get(
+                self._status, self._status)
+            self.taskAttentionReady.emit("real", title, reason or "请在运行日志中查看详情。")
+        elif self._notify_on_completion and self._status == "已完成":
             self.completionReady.emit("real", "刷取已完成", f"本次刷新 {result['refreshes']:,} 次。")
 
     @Slot(int, result=bool)
@@ -797,7 +1055,19 @@ class DemoController(QObject):
         self._refreshes = self._step = 0
         self._simulation = SimulationProgress()
         self._console.append("模拟刷取", f"开始模拟 · 计划 {target:,} 次")
-        self._tick_timer.start()
+        self._tick_timer.start(DEMO_INTERVAL_MS)
+        self.runChanged.emit()
+        return True
+
+    @Slot(result=bool)
+    def skipSimulation(self):
+        if self._run_mode != "simulation" or self._phase != "running" or self._refreshes >= self._target:
+            return False
+        self._simulation.advance(self._target)
+        self._refreshes = self._target
+        self._status = "模拟结算中"
+        # Publish one combined gain and let it settle before hiding the panel.
+        self._tick_timer.start(DEMO_SETTLE_MS)
         self.runChanged.emit()
         return True
 
@@ -805,9 +1075,14 @@ class DemoController(QObject):
     def stop(self):
         if self._phase != "running":
             return False
+        if self._run_mode == "simulation" and self._refreshes == self._target:
+            return False
         self._phase = "stopping"
         self._status = "正在停止"
         if self._run_mode == "equipment":
+            if self._gear_state["step"] == len(STEPS) + 1:
+                self.gearScoreCancelRequested.emit()
+                return True
             self._gear_state = {**self._gear_state, "status": "正在停止装备获取", "detail": "正在结束当前操作"}
         if self._worker is not None:
             self._worker.stop_event.set()
@@ -818,7 +1093,10 @@ class DemoController(QObject):
         return True
 
     def _tick(self):
-        if self._phase != "running":
+        if self._phase != "running" or self._run_mode != "simulation":
+            return
+        if self._refreshes == self._target:
+            self._finish("completed")
             return
         self._step += 1
         steps = min(self._target, DEMO_STEPS)

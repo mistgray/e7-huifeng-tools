@@ -1,4 +1,4 @@
-"""启动页与游戏内资源补丁的局部文字特征。"""
+"""启动页、服务器维护与游戏内资源补丁的局部文字特征。"""
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Optional, Tuple
@@ -15,6 +15,10 @@ _STROKE_KERNEL = np.ones((5, 5), dtype=np.uint8)
 
 class ResourcePatchUnavailable(Exception):
     """资源补丁流程需要人工确认，结束本局并保留已确认结果。"""
+
+
+class ServerMaintenance(Exception):
+    """服务器维护期间结束当前任务，交由用户在维护结束后重试。"""
 
 
 @dataclass(frozen=True)
@@ -79,6 +83,17 @@ def _text_position(strokes, name, threshold):
     if score >= threshold:
         return (x + template.shape[1] // 2, y + template.shape[0] // 2)
     return None
+
+
+def is_maintenance_screen(image):
+    if image is None or image.size != (1280, 720):
+        return False
+    # 两处固定文案共同确认页面。重连按钮上的数字和下方预计开放时间会变化。
+    title = _bright_strokes(image.crop((515, 432, 752, 530)))
+    if _text_position(title, 'maintenance_title', .88) is None:
+        return False
+    reconnect = _bright_strokes(image.crop((92, 597, 248, 672)))
+    return _text_position(reconnect, 'maintenance_reconnect', .88) is not None
 
 
 def detect_resource_patch(image):

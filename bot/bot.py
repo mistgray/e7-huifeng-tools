@@ -31,7 +31,9 @@ from pathlib import Path
 
 import numpy as np
 
-from .device import Device, rand_sleep, GAME_PKG
+from .progress import Progress, report
+from .device import Device, rand_sleep, GAME_PKG, MUMU_STATE_QUERY_TIMEOUT
+from .mumu import MuMuError
 from .vision import Vision, load_points, rgb
 from . import paths
 from .records import APP_VERSION, now, save_incident
@@ -40,7 +42,7 @@ from .purchase import PurchaseEvidence
 from .timing import RunTiming, measured, stage as timing_stage
 from .waiting import ResponseWait
 from .network import detect_network_prompt, NetworkRestart, NetworkUnavailable
-from .title import detect_resource_patch, detect_title, ResourcePatchUnavailable
+from .title import detect_resource_patch, detect_title, is_maintenance_screen, ResourcePatchUnavailable, ServerMaintenance
 from .diagnostics import Diagnostics, IncidentSnapshot
 from .items import BOOKMARK_PRICE, MEDAL_PRICE, FRIEND_TARGET, FRIEND_AMOUNT, FRIEND_PRICE
 
@@ -79,12 +81,16 @@ HEALTH = "cmp_健康忠告"
 DAILY_SIGNIN = "cmp_每日签到"
 COLLAB_SIGNIN = "cmp_联动签到"
 NETWORK_PAGES = ('disconnect', 'network_retry', 'network_wait', 'network_loading')
-PATCH_PAGES = ('patch_confirm', 'patch_wait', 'patch_download', 'patch_install')
+PATCH_PROGRESS_PAGES = ('patch_download', 'patch_install')
+PATCH_PAGES = ('patch_confirm', 'patch_wait') + PATCH_PROGRESS_PAGES
+PATCH_CONFIRM_TIMEOUT = 10 * 60
+PATCH_PROGRESS_TIMEOUT = 10 * 60
 PAGE_LABELS = {
     'signin': '每日签到', 'announce': '公告', 'shop': '秘密商店', 'lobby': '大厅',
     'health': '健康游戏忠告', 'startup': '游戏启动画面', 'white': '白屏或白色过渡画面',
     'title': '点击开始界面',
     'title_wait': '开始界面特征尚未完整，等待轻触提示',
+    'maintenance': '服务器维护中',
     'patch_confirm': '更新补丁确认窗口', 'patch_wait': '等待补丁窗口按钮显示完整',
     'patch_download': '正在下载游戏资源', 'patch_install': '正在安装游戏补丁',
     'black': '黑色空画面，等待有效画面',
@@ -92,6 +98,8 @@ PAGE_LABELS = {
     'network_wait': '网络重连倒计时或等待提示', 'network_loading': '网络加载画面',
     'unknown': '尚未识别的界面', 'capture_failed': '尚未取得有效画面',
 }
+PATCH_STATUS = {**{page: PAGE_LABELS[page] for page in PATCH_PROGRESS_PAGES},
+                'patch_wait': '正在等待补丁下载量', 'patch_confirm': '正在确认游戏补丁'}
 # 断线提示不用 cmp: 半透明混色导致文字色随背景变化 (用户指出), 改用模板 disconnect
 
 # 已知弹窗 → 关闭方式 (弹窗清扫层用, 幂等)
@@ -228,6 +236,7 @@ class BookmarkBot:
             if prompt.kind == 'loading':
                 self.log("[network] 游戏正在加载或重连，等待响应")
             elif prompt.kind == 'retry_wait':
+                report(self, Progress.NETWORK_WAIT)
                 self.log("[network] 尚未识别到可点击重试提示，继续等待网络重连")
         if prompt.kind in ('loading', 'retry_wait'):
             self._network_retry_latched = False
@@ -254,10 +263,12 @@ class BookmarkBot:
             raise NetworkUnavailable("网络提示的点击未返回成功，停止本局并保留待核实操作")
         if prompt.kind == 'retry_ready':
             self._network_retries += 1
+            report(self, Progress.NETWORK_RETRY)
             self.log("[network] 已点击网络重试，继续核对原操作结果")
             if wait is not None:
                 wait.network_retried()
             return True
+        report(self, Progress.NETWORK_RETRY)
         self.log("[network] 服务器连接已中断，重新连接游戏")
         if self._pending_purchase is not None:
             raise PurchaseUnconfirmed("购买后服务器连接中断，当前购买结果待核实；停止本局，不重复付款")
@@ -266,19 +277,22 @@ class BookmarkBot:
             raise NetworkRestart("服务器连接中断，转入游戏恢复流程", reconnect_clicked=True)
         return True
 
-    def _resolve_network(self, wait=None):
+    def _resolve_network(self, wait=None, *, deadline=None):
         """网络提示处理后重新截图；调用方只获得恢复后的画面。"""
         started = time.monotonic()
+        if deadline is not None and started >= deadline:
+            return False
         handled = False
         try:
             while self._network_step(wait):
                 handled = True
                 if wait is None:
-                    wait = ResponseWait(self.log, self.cfg['result_timeout'], "网络恢复结果")
+                    wait = ResponseWait(self, self.cfg['result_timeout'], "网络恢复结果")
                 if not wait.waiting():
                     return False
-                self._pause(.2)
-                if not self.snap():
+                end = wait.deadline if deadline is None else min(wait.deadline, deadline)
+                self._pause(max(0, min(.2, end - time.monotonic())))
+                if not self.snap(deadline=end):
                     return False
             return self.v.img is not None
         finally:
@@ -297,6 +311,7 @@ class BookmarkBot:
                 self.timings.set_mode("fast")
                 if recovering:
                     self._fast_resumed_at = self.stats.refreshes
+                    report(self, Progress.FAST_RESUMED)
                     self.log("[ok] 商店与天空石数量已核对，快速刷取已重新开启")
                 else:
                     self.log("[ok] 快速刷取已开启")
@@ -313,6 +328,7 @@ class BookmarkBot:
             self.log("[!] 快速刷取%s失败，本局使用普通模式: %s" % (
                 "恢复" if recovering else "开启", error))
         self._close_capture()
+        report(self, Progress.FAST_DISABLED)
         self._fast_blocked = True
         self._fast_resume_pending = False
         return False
@@ -363,6 +379,7 @@ class BookmarkBot:
         if self._fast_resume_pending:
             self.log("[!] 快速刷取暂时中断，将先恢复游戏并重新扫描商品: %s" % reason)
         else:
+            report(self, Progress.FAST_DISABLED)
             self.log("[!] 快速刷取已回退普通模式，本局不再自动开启: %s" % reason)
         if self._pending_refresh is not None:
             self.log("[refresh] 上一次刷新结果尚未确认，恢复游戏后将核对天空石数量")
@@ -376,7 +393,7 @@ class BookmarkBot:
         before = tracker.pending["before"]
         already_retried = self._recovered_refresh_retry_at == self.stats.refreshes
         # 完整导航恢复完成后单独核对一次，不让启动耗时吃掉有效观察窗口。
-        wait = ResponseWait(self.log, self.cfg["result_timeout"] if timeout is None else timeout,
+        wait = ResponseWait(self, self.cfg["result_timeout"] if timeout is None else timeout,
                             "中断前的刷新结果")
         last_value = None
         unchanged_since = last_match_at = None
@@ -412,7 +429,7 @@ class BookmarkBot:
                 break
             self._pause(.25)
             try:
-                self.snap()
+                self.snap(deadline=wait.deadline)
             except Exception as error:
                 self.v.clear_frame()
                 self._last_region = None
@@ -460,7 +477,7 @@ class BookmarkBot:
     # ================================================================ 工具
 
     @measured("operations", "capture")
-    def snap(self, name=None):
+    def snap(self, name=None, *, deadline=None):
         if self.v.img is not None:
             self._previous_frame = (self.v.img, self._frame_at)
         # 先作废旧帧: 截图失败或抛出异常时, 后续不能沿用旧画面点击/判定。
@@ -468,7 +485,7 @@ class BookmarkBot:
         self._last_region = None
         self._frame_source = None
         started = time.monotonic()
-        img = self.dev.screenshot()
+        img = self.dev.screenshot() if deadline is None else self.dev.screenshot(deadline=deadline)
         self._capture_seconds = time.monotonic() - started
         if img is None:
             self.timings.event("capture_failures")
@@ -580,15 +597,15 @@ class BookmarkBot:
             temporary.replace(destination)
 
     def wait_for(self, check_fn, timeout=15, interval=(0.3, 0.5), desc=""):
-        t0 = time.time()
-        while time.time() - t0 < timeout:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             self._check_stop()
-            if self.snap():
-                if not self._resolve_network():
+            if self.snap(deadline=deadline):
+                if not self._resolve_network(deadline=deadline):
                     return False
                 if check_fn(self.v):
                     return True
-            rand_sleep(*interval)
+            self._pause(max(0, min(random.uniform(*interval), deadline - time.monotonic())))
         self.log("[!] 等待超时: %s" % desc)
         return False
 
@@ -607,6 +624,7 @@ class BookmarkBot:
     def classify_page(self, img=None):
         """页面状态机 (2026-09-19): 把当前画面归入唯一页面类别。
         判定顺序即优先级 (前面的页面可能结构上像后面的):
+          maintenance  服务器维护页 (确认后停止导航)
           signin      每日签到 (遮挡大厅，优先按返回关闭)
           announce    公告窗 (含金tab+深窗体, 必须先于 white: 窗体四周可能偏亮)
           disconnect  服务器连接中断
@@ -630,6 +648,8 @@ class BookmarkBot:
         """
         if img is not None:
             self.v.set_frame(img)
+        if is_maintenance_screen(self.v.img):
+            return 'maintenance'
         if self._on_daily_signin():
             return "signin"
         if self._on_announcement():
@@ -791,7 +811,11 @@ class BookmarkBot:
         page = self.classify_page() if self.v.img is not None else 'capture_failed'
         if self._nav_pages.get(stage) != page:
             self._nav_pages[stage] = page
+            if stage == '恢复商店' and page in ('lobby', 'shop'):
+                report(self, Progress.SHOP)
             self.log("[nav] %s：%s" % (stage, PAGE_LABELS[page]))
+        if page == 'maintenance':
+            raise ServerMaintenance("第七史诗服务器维护中，本次任务已停止。请在维护结束后重试。")
         return page
 
     def _nav_input(self, message, key=None, *, position=None):
@@ -853,14 +877,14 @@ class BookmarkBot:
         - back 后若菜单亮起且仍不在大厅/商店 → **继续用菜单返回**, 不判失败
         - 失败仅当: 超时, 或连续两轮画面完全静止 (动作无效)
         """
-        deadline = time.time() + timeout
+        deadline = time.monotonic() + timeout
         self._nav_pages.pop('返回大厅', None)
         self.log("[nav] 开始恢复大厅或秘密商店")
         stuck = 0
         fallback_clicks = 0
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             self._check_stop()
-            if not self.snap():
+            if not self.snap(deadline=deadline):
                 self._pause(0.6)
                 continue
             result = self._return_state()
@@ -872,7 +896,7 @@ class BookmarkBot:
             if self._menu_lit():
                 self._nav_input("菜单可用，尝试打开右上角菜单", '菜单按钮')
                 self._pause(0.8)
-                if not self.snap():
+                if not self.snap(deadline=deadline):
                     continue
                 result = self._return_state()
                 if result == 'wait':
@@ -885,13 +909,13 @@ class BookmarkBot:
                 self._nav_input("当前没有可用菜单，尝试按系统返回")
                 action = "系统返回"
             # --- 等界面过渡完成: 出现变化后, 再等静止 (加载中不判失败) ---
-            t0 = time.time()
+            settle_deadline = min(deadline, time.monotonic() + 8)
             changed = False
             diverted = False
-            while time.time() - t0 < 8:
+            while time.monotonic() < settle_deadline:
                 self._check_stop()
                 self._pause(0.6)
-                if not self.snap():
+                if not self.snap(deadline=settle_deadline):
                     continue
                 result = self._return_state()
                 if result == 'wait':
@@ -907,7 +931,7 @@ class BookmarkBot:
             # 界面未变化 → 静止确认 (再等 2s 复测一次)
             if not changed:
                 self._pause(2.0)
-                if not self.snap():
+                if not self.snap(deadline=deadline):
                     continue
                 result = self._return_state()
                 if result == 'wait':
@@ -949,6 +973,7 @@ class BookmarkBot:
                 self.log("[nav] 当前不在大厅, 先回大厅 ...")
                 if self.return_to_lobby() is not True:
                     return False
+            report(self, Progress.SHOP)
             self.log("[nav] 进入秘密商店 (第%d次)" % (attempt + 1))
             self.tap("大厅_唤出UI空白", jitter=0)    # 确保大厅 UI 可交互
             self._pause(0.8)
@@ -1021,14 +1046,15 @@ class BookmarkBot:
         """健康忠告后等待公告界面出现 (掉线时序: 忠告 → 加载 → 公告)。
         已知启动、忠告、白屏只等待；未知静止页面保留有限期限内的左下补点。
         超时保存已观测现场。"""
-        t0 = time.time()
-        last_click = time.time()
+        t0 = time.monotonic()
+        deadline = t0 + timeout
+        last_click = t0
         prev = None                       # 首帧后才有灰度图可比
         logged = False
         self._nav_pages.pop('等待公告', None)
-        while time.time() - t0 < timeout:
+        while time.monotonic() < deadline:
             self._check_stop()
-            if not self.snap():
+            if not self.snap(deadline=deadline):
                 prev = None
                 self._pause(1.0)
                 continue
@@ -1041,7 +1067,7 @@ class BookmarkBot:
                 return True             # 交给进入大厅阶段按页面处理，不执行未知补点
             if page == "announce":
                 if not logged:
-                    self.log("[announce] 公告界面已出现 (等待 %.1fs)" % (time.time() - t0))
+                    self.log("[announce] 公告界面已出现 (等待 %.1fs)" % (time.monotonic() - t0))
                     logged = True
                 return True
             if page in ("shop", "lobby"):
@@ -1056,25 +1082,36 @@ class BookmarkBot:
             # 未知标题或推进页面: 画面静止超 5s → 补点 (左下位置与 _tap_until_lobby 同源,
             # 画面中心会误触礼包弹窗 —— 2026-09-14 用户实测)
             cur = self._frame_gray()
-            if prev is not None and self._mad(prev, cur) < 2 and time.time() - last_click > 5:
+            if prev is not None and self._mad(prev, cur) < 2 and time.monotonic() - last_click > 5:
                 self._nav_input("等待公告时未知画面无变化，尝试点击左下角继续", '商店_立即更新')
-                last_click = time.time()
+                last_click = time.monotonic()
             prev = cur
             self._pause(1.0)
         self.log("[announce] 等待公告界面超时 (%ds), 保存异常截图" % timeout)
         self.save_anomaly("wait_announcement_timeout")
         return False
 
-    def _wait_resource_patch(self, page, timeout=300):
-        """补丁期间只处理明确确认和网络提示，等新画面恢复后交回启动流程。"""
-        deadline = time.monotonic() + timeout
+    def _wait_resource_patch(self, page, timeout=PATCH_CONFIRM_TIMEOUT, *, progress_timeout=PATCH_PROGRESS_TIMEOUT):
+        """确认按钮和下载安装各自计时。开始下载后，界面变化不再重置时限。"""
+        downloading = page in PATCH_PROGRESS_PAGES
+        deadline = time.monotonic() + (progress_timeout if downloading else timeout)
         next_click = 0.
         attempts = 0
         ready_streak = 0
+        ready_since = 0.
+        last_status = ''
         self._nav_pages.pop('游戏补丁', None)
-        while time.monotonic() < deadline:
+        while (now := time.monotonic()) < deadline:
             self._check_stop()
-            if page == 'patch_confirm' and time.monotonic() >= next_click:
+            if page in PATCH_PROGRESS_PAGES and not downloading:
+                downloading = True
+                deadline = now + progress_timeout
+            status = PATCH_STATUS.get(page, '')
+            if status and status != last_status and (not downloading or page in PATCH_PROGRESS_PAGES):
+                report(self, Progress.PATCH, status)
+                self.log('[patch] ' + status)
+                last_status = status
+            if not downloading and page == 'patch_confirm' and now >= next_click:
                 if attempts >= 2:
                     raise ResourcePatchUnavailable("游戏补丁仍未开始，请在 MuMu 中检查更新窗口。")
                 patch = detect_resource_patch(self.v.img)
@@ -1083,23 +1120,36 @@ class BookmarkBot:
                     attempts += 1
                     next_click = time.monotonic() + 3
             elif page in NETWORK_PAGES:
+                last_status = ''
                 self._network_step(recovering=True)
 
             if page in ('title', 'announce', 'health', 'startup', 'signin', 'lobby', 'shop'):
+                if not ready_streak:
+                    ready_since = now
                 ready_streak += 1
-                if ready_streak >= 2:
+                # 下载文字偶尔消失，这时底下的开始画面会短暂露出。
+                if ready_streak >= 2 and (page != 'title' or not downloading or now - ready_since >= 2):
+                    report(self, Progress.PATCH_DONE)
                     self.log("[boot] 已离开补丁界面，继续游戏启动流程")
                     return
             else:
                 ready_streak = 0
-            self._pause(.35)
-            self.snap()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self._pause(min(.35, remaining))
+            if time.monotonic() >= deadline:
+                break
+            self.snap(deadline=deadline)
             page = self._nav_page('游戏补丁')
-        raise ResourcePatchUnavailable("等待游戏补丁超时，请在 MuMu 中检查更新是否完成。")
+        self._check_stop()
+        if downloading:
+            raise ResourcePatchUnavailable("等待游戏补丁超时，请在 MuMu 中确认下载和安装已完成后再试。")
+        raise ResourcePatchUnavailable("等待游戏补丁确认超时，请在 MuMu 中检查更新窗口。")
 
     def _tap_until_lobby(self, timeout=150):
         """开始提示就绪后点击；未知窗口用左下角，返回仅用于公告和签到。"""
-        deadline = time.time() + timeout
+        deadline = time.monotonic() + timeout
         clicks = 0
         signin_returns = 0
         prompt_wait_logged = False
@@ -1108,9 +1158,9 @@ class BookmarkBot:
         next_corner = 0.
         unknown_since = None
         self._nav_pages.pop('公告后恢复', None)
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             self._check_stop()
-            if not self.snap():
+            if not self.snap(deadline=deadline):
                 unknown_since = None
                 self._pause(1.0)
                 continue
@@ -1120,7 +1170,7 @@ class BookmarkBot:
                 unknown_since = None
             if page in PATCH_PAGES:
                 self._wait_resource_patch(page)
-                deadline = time.time() + timeout
+                deadline = time.monotonic() + timeout
                 prompt_wait_logged = False
                 start_attempts = 0
                 last_start = None
@@ -1175,7 +1225,7 @@ class BookmarkBot:
                 # —— 2026-09-19 用户实测 back 可关公告; 失败再补点 X 兜底)
                 self._nav_input("尝试按返回关闭公告")
                 self._pause(2.0)
-                if not self.snap():
+                if not self.snap(deadline=deadline):
                     continue
                 if self._nav_page('公告后恢复') == 'announce':
                     self._nav_input("公告仍在，尝试点击公告关闭按钮", '公告_关闭')
@@ -1204,10 +1254,13 @@ class BookmarkBot:
         """最后兜底: 强制重启游戏。冷启动要 2~3 分钟, 且必然经过 健康忠告→公告→标题屏,
         必须走引导流程 (2026-09-19: 原实现直等菜单按钮可见, 会被公告页卡死 240s)。"""
         self.save_anomaly("restart_game")
+        report(self, Progress.GAME_RESTART)
         self.log("[boot] 恢复失败, 正在重启游戏 ...")
         self.dev.shell("am force-stop %s" % GAME_PKG, timeout=30)
         self._pause(random.uniform(2.0, 4.0))
-        self.dev.launch_game()
+        if not self.dev.launch_game():
+            self._check_stop()
+            return False
         if not self._wait_game_boot(timeout=60):
             return False
         self._pause(random.uniform(1.0, 2.0))
@@ -1224,12 +1277,12 @@ class BookmarkBot:
         等待阶段限时 timeout；启动图标和白屏只等待，不执行通用返回。
         一旦公告/忠告出现, 恢复阶段 (_tap_until_lobby) 不再受此限制。"""
         self._notify_game_up()
-        t0 = time.time()
+        deadline = time.monotonic() + timeout
         seen_notice = False
         self._nav_pages.pop('启动引导', None)
-        while time.time() - t0 < timeout:
+        while time.monotonic() < deadline:
             self._check_stop()
-            if not self.snap():
+            if not self.snap(deadline=deadline):
                 self._pause(0.5)
                 continue
             page = self._nav_page('启动引导')
@@ -1239,7 +1292,7 @@ class BookmarkBot:
                 continue
             if page == "shop":
                 self._pause(0.6)            # 二次确认: 亮色画面偶发瞬时误命中
-                if self.snap() and self.classify_page() == "shop":
+                if self.snap(deadline=deadline) and self._nav_page('启动引导') == "shop":
                     self.log("[boot] 游戏恢复到商店页")
                     return True
                 continue
@@ -1262,6 +1315,7 @@ class BookmarkBot:
             return False
         # 恢复阶段: 公告→点X→加载期补点→大厅 (不受等待阶段时限约束)
         if self._tap_until_lobby():
+            report(self, Progress.SHOP)
             self.log("[boot] 游戏启动引导已完成")
             return True
         return False
@@ -1287,11 +1341,16 @@ class BookmarkBot:
         boot_needed = False
         if not self.dev.wait_foreground(GAME_PKG, timeout=5):
             self._check_stop()            # 停止导致等待返回 False 时, 不再启动游戏
-            self.log("[boot] 游戏未在前台, 启动 ...")
-            if not self.dev.is_running():
-                self.dev.launch()
+            instance = self.dev.instance_info(timeout=MUMU_STATE_QUERY_TIMEOUT)
+            self._check_stop()
+            if instance.get("is_process_started") is False and instance.get("is_android_started") is not True:
+                if not self.dev.launch():
+                    self._check_stop()
+                    return False
+            report(self, Progress.GAME_START)
+            if not self.dev.launch_game():
                 self._check_stop()
-            self.dev.launch_game()
+                return False
             self._check_stop()
             boot_needed = True
         else:
@@ -1301,14 +1360,13 @@ class BookmarkBot:
             # 启动画面的白色文字会瞬时误命中 in_shop 判定点, 不能跳过引导。
             self._wait_game_boot(timeout=60)
             self._check_stop()
-        self.snap()
-
-        deadline = time.time() + self.cfg["soft_recover_deadline"]
+        deadline = time.monotonic() + self.cfg["soft_recover_deadline"]
+        self.snap(deadline=deadline)
         self._nav_pages.pop('恢复商店', None)
         fail_streak = 0
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             self._check_stop()
-            if self.v.img is None and not self.snap():
+            if self.v.img is None and not self.snap(deadline=deadline):
                 self._pause(0.5)
                 continue
             # 每次取得新帧先完整分流；启动与加载优先于未知页面清扫。
@@ -1319,16 +1377,20 @@ class BookmarkBot:
             if page in ('disconnect', 'network_retry', 'network_wait', 'network_loading'):
                 self._network_step(recovering=True)
                 self._pause(.2)
-                self.snap()
+                self.snap(deadline=deadline)
                 continue
             if page == 'startup':
+                report(self, Progress.GAME_START)
                 self.log("[boot] 游戏仍在启动，进入启动引导等待")
-                self._wait_game_boot(timeout=60)
-                self.snap()
+                # 只有引导确实到达大厅或商店才重新计时，卡在启动图标仍受原时限约束。
+                if self._wait_game_boot(timeout=60):
+                    deadline = time.monotonic() + self.cfg["soft_recover_deadline"]
+                self._check_stop()
+                self.snap(deadline=deadline)
                 continue
             if page in PATCH_PAGES:
                 self._wait_resource_patch(page)
-                deadline = time.time() + self.cfg["soft_recover_deadline"]
+                deadline = time.monotonic() + self.cfg["soft_recover_deadline"]
                 continue
             if page in ('announce', 'title', 'title_wait'):
                 self.log("[boot] 检测到%s，继续进入大厅" % PAGE_LABELS[page])
@@ -1342,7 +1404,7 @@ class BookmarkBot:
                 continue
             if page in ('white', 'black'):
                 self._pause(1.0)            # 白色加载页: 等待, 不做任何点击
-                self.snap()
+                self.snap(deadline=deadline)
                 continue
             if page == 'shop':
                 if self._prepare_shop():
@@ -1568,7 +1630,7 @@ class BookmarkBot:
                    "refresh_index": self.stats.refreshes, "confirmation_sent": False,
                    "started_at": now()}
         self._pending_purchase = attempt
-        wait = ResponseWait(self.log, self.cfg["result_timeout"], "购买结果")
+        wait = ResponseWait(self, self.cfg["result_timeout"], "购买结果")
         try:
             attempt["confirmation_sent"] = bool(self.dev.tap(*self.p["xy"]["商店_购买弹窗_确认"]))
         except Exception as error:
@@ -1581,7 +1643,7 @@ class BookmarkBot:
         while wait.waiting():
             self._check_stop()
             try:
-                captured = self.snap()
+                captured = self.snap(deadline=wait.deadline)
             except Exception as error:
                 self.v.clear_frame()
                 self._last_region = None
@@ -1911,7 +1973,7 @@ class BookmarkBot:
                             self.scan_and_buy()
                     if not self.shop_ready():
                         raise ScanIncomplete("扫描结束时商店页面未就绪")
-                except (PurchaseUnconfirmed, NetworkUnavailable, ResourcePatchUnavailable):
+                except (PurchaseUnconfirmed, NetworkUnavailable, ResourcePatchUnavailable, ServerMaintenance):
                     raise
                 except NetworkRestart as error:
                     if self._fast is not None:
@@ -2001,7 +2063,7 @@ class BookmarkBot:
             self.end_reason = str(error)
             self.log("[X] " + self.end_reason)
             self.save_anomaly("network_unavailable")
-        except ResourcePatchUnavailable as error:
+        except (MuMuError, ResourcePatchUnavailable, ServerMaintenance) as error:
             self.end_reason = str(error)
             self.log("[X] " + self.end_reason)
         except PurchaseUnconfirmed as error:

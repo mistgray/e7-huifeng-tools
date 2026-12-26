@@ -32,7 +32,7 @@ class RefreshRecoveryTests(unittest.TestCase):
         for top, bottom in zip(TOP_CENTERS[2:], BOTTOM_CENTERS[:2]):
             self.bottom.paste(self.top.crop((550, top - 78, 980, top)), (550, bottom - 78))
         self.device = SimpleNamespace(stop_event=Event(),
-                                      screenshot=Mock(side_effect=lambda: self.top.copy()),
+                                      screenshot=Mock(side_effect=lambda **kwargs: self.top.copy()),
                                       tap=Mock())
         self.bot = BookmarkBot(self.device, ROOT / "point_2026.lua",
                                cfg={"save_dir": directory.name, "result_timeout": 3},
@@ -185,7 +185,7 @@ class FastStartupTests(unittest.TestCase):
         self.device.fast_capture_active = False
 
     def test_native_refusal_tries_adb_and_keeps_verified_source_for_scanning(self):
-        self.device.screenshot = Mock(side_effect=lambda: (
+        self.device.screenshot = Mock(side_effect=lambda **kwargs: (
             self.unreadable if self.device.fast_capture_active else self.top).copy())
         self.assertTrue(self.bot._start_fast_mode())
         self.assertEqual(self.bot._fast.balance, 13047)
@@ -204,7 +204,7 @@ class FastStartupTests(unittest.TestCase):
         self.device.tap.assert_not_called()
 
     def test_both_sources_unreadable_finish_startup_without_charging(self):
-        self.device.screenshot = Mock(side_effect=self.unreadable.copy)
+        self.device.screenshot = Mock(side_effect=lambda **kwargs: self.unreadable.copy())
         self.assertFalse(self.bot._start_fast_mode())
         self.assertGreaterEqual(self.clock, 8)
         self.assertLess(self.clock, 9)
@@ -217,7 +217,7 @@ class FastStartupTests(unittest.TestCase):
 
     def test_late_shop_entry_keeps_the_full_startup_window(self):
         blank = Image.new("RGB", (1280, 720))
-        self.device.screenshot = Mock(side_effect=lambda: (blank if self.clock < 9 else self.top).copy())
+        self.device.screenshot = Mock(side_effect=lambda **kwargs: (blank if self.clock < 9 else self.top).copy())
         self.assertTrue(self.bot._start_fast_mode())
         self.assertGreaterEqual(self.clock, 9)
         self.assertTrue(self.device.fast_capture_active)

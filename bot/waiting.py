@@ -1,10 +1,11 @@
 """服务器结果的有限观察窗口；正常结果就绪后由调用方立即结束。"""
 import time
+from .progress import Progress, report
 
 
 class ResponseWait:
-    def __init__(self, log, timeout, result):
-        self.log = log
+    def __init__(self, bot, timeout, result):
+        self.bot = bot
         self.timeout = timeout
         self.started = time.monotonic()
         self.deadline = self.started + timeout
@@ -18,7 +19,8 @@ class ResponseWait:
             return False
         if not self.notified and now - self.started >= 8:
             self.notified = True
-            self.log("[!] 游戏响应较慢，继续等待%s" % self.result)
+            report(self.bot, Progress.SLOW_RESPONSE, self.result)
+            self.bot.log("[!] 游戏响应较慢，继续等待%s" % self.result)
         return True
 
     def network_countdown(self):

@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from PySide6.QtCore import QObject, Property, QRect, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QGuiApplication, QIcon
 from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtQuick import QQuickWindow
 from PySide6.QtQuickControls2 import QQuickStyle
 
 
@@ -171,6 +172,7 @@ class PreviewToolbox(QObject):
     historyChanged = Signal()
     gearReviewRequested = Signal()
     completionReady = Signal(str, str, str)
+    taskAttentionReady = Signal(str, str, str)
 
     def __init__(self, folder):
         super().__init__()
@@ -277,6 +279,10 @@ class PreviewToolbox(QObject):
         return {"selected": self._index, "selectedLabel": choices[self._index]["label"], "choices": choices,
                 "directory": r"C:\MuMuPlayer", "checking": self._devices_checking, "error": ""}
 
+    @Property(bool, notify=devicesChanged)
+    def mumuLocationReady(self):
+        return not self._devices_checking
+
     @Slot(int)
     def selectDevice(self, index):
         if index in (0, 1):
@@ -299,7 +305,7 @@ class PreviewToolbox(QObject):
 
     @Property("QVariantMap", notify=gearSettingsChanged)
     def gearSettings(self):
-        return {"executable": self._executable, "error": ""}
+        return {"executable": self._executable, "error": "", "locationReady": bool(self._executable), "waitComplete": True}
 
     @Property("QVariantMap", notify=fribbelsEnvironmentChanged)
     def fribbelsEnvironment(self):
@@ -542,6 +548,7 @@ class PreviewToolbox(QObject):
 
 
 def load_preview(folder, *, visuals=False):
+    QQuickWindow.setDefaultAlphaBuffer(True)
     toolbox = PreviewToolbox(folder)
     engine = QQmlApplicationEngine()
     engine.setInitialProperties({"toolbox": toolbox, "equipment": toolbox.equipment, "visualPreview": visuals})

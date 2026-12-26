@@ -3,6 +3,7 @@ import time
 
 import numpy as np
 
+from .progress import Progress, report
 from .fast_vision import (load_assets, SkyReader, TopGate, ViewportGate, ncc, same_stock_rows,
                           TOP_REGIONS, BOTTOM_REGIONS, TOP_CENTERS, BOTTOM_CENTERS,
                           BOTTOM_SWIPE, SKY_ICON_SEARCH)
@@ -49,8 +50,9 @@ class FastShop:
             self.bot.dev.start_fast_capture(retry=True)
         else:
             self.bot.dev.start_fast_capture()
+        report(self.bot, Progress.FAST_CHECK)
         self.bot.log("[fast] 正在核对天空石余额")
-        wait = ResponseWait(self.bot.log, self.bot.cfg["result_timeout"], "商店画面与天空石数量")
+        wait = ResponseWait(self.bot, self.bot.cfg["result_timeout"], "商店画面与天空石数量")
         unreadable_since = None
         rejection_context = None
         last_rejection = None
@@ -63,6 +65,7 @@ class FastShop:
             self.balance = self.reader.read(image)
             if self.balance is not None:
                 if self._keep_adb_capture:
+                    report(self.bot, Progress.FAST_VERIFIED)
                     self.bot.log("[fast] 已用 ADB 核对天空石余额，继续快速刷取")
                 return True
             source = self.bot._frame_source
@@ -75,6 +78,7 @@ class FastShop:
                 if source[0] != "native":
                     break
                 self._save_startup_wallet_sample(*last_rejection)
+                report(self.bot, Progress.FAST_RECHECK)
                 self.bot.log("[fast] 原生截图读不清天空石余额，正在用 ADB 截图复核")
                 self.bot.dev.close()
                 # 刷取核对和刷新记账都使用刚验证的来源，避免扫描时切回拒读的原生画面。
@@ -146,11 +150,14 @@ class FastShop:
             gate.max_gap = gap
 
     def snap(self, wait=None):
-        if not self.bot.snap():
+        if wait is None and self.pending is not None:
+            wait = self._pending_wait
+        captured = self.bot.snap() if wait is None else self.bot.snap(deadline=wait.deadline)
+        if not captured:
             raise FastFlowError("截图失败，当前画面已作废")
         if self.bot.v.img.size != (1280, 720):
             raise FastFlowError("快速刷取需要 1280×720 画面，当前截图尺寸不符")
-        if not self.bot._resolve_network(wait or self._pending_wait):
+        if not self.bot._resolve_network(wait):
             if self.bot._network_prompt() is not None:
                 raise NetworkRestart("网络响应仍未恢复，转入游戏页面恢复")
             raise FastFlowError("网络等待后尚未取得可读取的画面")
@@ -166,7 +173,7 @@ class FastShop:
         if self.pending is None:
             return
         if self._pending_wait is None:
-            self._pending_wait = ResponseWait(self.bot.log,
+            self._pending_wait = ResponseWait(self.bot,
                 self.bot.cfg["result_timeout"] if timeout is None else timeout, "刷新结果")
         while self.pending is not None:
             self.bot._check_stop()
@@ -340,7 +347,7 @@ class FastShop:
         started = time.monotonic()
         retried = False
         context = self.purchase_context
-        wait = ResponseWait(self.bot.log, self.bot.cfg["result_timeout"], "购买确认弹窗")
+        wait = ResponseWait(self.bot, self.bot.cfg["result_timeout"], "购买确认弹窗")
         while wait.waiting():
             self.snap(wait=wait)
             if self.bot.v.cmp(BUY_POPUP) is not None:
@@ -383,7 +390,7 @@ class FastShop:
             raise FastFlowError("刷新入口未完成")
         self.top_gate.reset()
         self.upper_gate.reset()
-        wait = ResponseWait(self.bot.log, self.bot.cfg["result_timeout"], "刷新确认窗口或免费刷新结果")
+        wait = ResponseWait(self.bot, self.bot.cfg["result_timeout"], "刷新确认窗口或免费刷新结果")
         while wait.waiting():
             image = self.snap(wait=wait)
             if self.bot.v.cmp(REFRESH_POPUP) is not None:
@@ -400,7 +407,7 @@ class FastShop:
         else:
             raise FastFlowError("刷新确认窗口或免费刷新结果未确认")
         self.pending = {"paid": True, "before": before}
-        self._pending_wait = ResponseWait(self.bot.log, self.bot.cfg["result_timeout"], "刷新结果")
+        self._pending_wait = ResponseWait(self.bot, self.bot.cfg["result_timeout"], "刷新结果")
         if not self.bot.tap("商店_刷新弹窗_确认"):
             self.bot._check_stop()
             raise FastFlowError("刷新确认指令未完成")

@@ -174,6 +174,7 @@ class WindowsOverlay:
         self._show = bind("ShowWindow", wintypes.BOOL, hwnd, ctypes.c_int)
         self._restore = bind("ShowWindowAsync", wintypes.BOOL, hwnd, ctypes.c_int)
         self._activate = bind("SetForegroundWindow", wintypes.BOOL, hwnd)
+        self._post = bind("PostMessageW", wintypes.BOOL, hwnd, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
         self._bring_to_top = bind("BringWindowToTop", wintypes.BOOL, hwnd)
         self._attach = bind("AttachThreadInput", wintypes.BOOL, wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
         self._thread = ctypes.windll.kernel32.GetCurrentThreadId
@@ -207,6 +208,9 @@ class WindowsOverlay:
 
     def can_present(self, window):
         return self.owns(window) and self._visible(window.main)
+
+    def request_close(self, window):
+        return self.owns(window) and self._post(window.main, 0x0010, 0, 0)  # WM_CLOSE
 
     def show_in_foreground(self, window):
         if self.active(window):
@@ -333,6 +337,7 @@ class TaskOverlay(QObject):
         self._timer.timeout.connect(self._track)
         toolbox.bookmarkStarted.connect(self._start_bookmarks)
         toolbox.gearStarted.connect(self._start_gear)
+        toolbox.gearWindowCloseRequested.connect(self._close_gear_window)
         toolbox.runChanged.connect(self._run_changed)
         QGuiApplication.instance().aboutToQuit.connect(self.shutdown)
 
@@ -343,6 +348,12 @@ class TaskOverlay(QObject):
     @Slot(str, int)
     def _start_gear(self, directory, index):
         self._start("equipment", directory, index)
+
+    @Slot(str, int)
+    def _close_gear_window(self, handle, pid):
+        window = InstanceWindow(int(handle), 0, pid)
+        if self._native.request_close(window):
+            self._toolbox.console.append("装备获取", "已请求正常关闭本次任务的 Fribbels 窗口。")
 
     def _start(self, mode, directory, index):
         self._hide()

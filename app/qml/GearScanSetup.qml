@@ -7,112 +7,250 @@ Rectangle {
     objectName: "gearAcquisitionCard"
     required property Theme theme
     required property var toolbox
+    property var scorer: null
     signal settingsRequested
     readonly property var settings: toolbox.gearSettings
     readonly property var result: toolbox.gearScan
     readonly property var devices: toolbox.deviceInfo
     readonly property var environment: toolbox.fribbelsEnvironment
-    readonly property bool configured: environment.ready && devices.directory.length > 0 && devices.selected >= 0
+    readonly property bool configured: environment.ready && hasDevice
     readonly property bool needsConfiguration: !devices.checking && !environment.checking
                                   && !toolbox.fribbelsInstallers.state.active && !configured
-    readonly property bool ready: !toolbox.busy && !devices.checking
+    readonly property bool onlineScoring: !!scorer?.available
+    readonly property bool ready: !toolbox.busy && !scorer?.busy && !devices.checking
                                   && !toolbox.fribbelsInstallers.state.active
                                   && configured
-    implicitHeight: content.implicitHeight + 36
-    color: theme.surface
-    border.color: theme.line
-    radius: 14
+    readonly property bool hasDevice: devices.ready ?? (devices.directory.length > 0 && devices.selected >= 0)
+    readonly property bool scanning: toolbox.busy && toolbox.run.mode === "equipment"
+    readonly property bool working: scanning || !!scorer?.busy
+    readonly property var score: scorer?.state || ({})
+    readonly property bool scoreError: !working && !!score.retry && !result.canResume
+    readonly property bool setupMode: !working && !scoreError && !configured
+    implicitHeight: Math.max(306, content.implicitHeight + 48)
+    gradient: Gradient {
+        orientation: Gradient.Horizontal
+        GradientStop { position: 0; color: panel.theme.heroStart }
+        GradientStop { position: 1; color: panel.theme.heroEnd }
+    }
+    radius: 16
+    border.color: cardAction.visualFocus || cardAction.hovered ? theme.accent
+                  : Qt.tint(theme.line, Qt.alpha(theme.accent, 0.12))
+    scale: cardAction.down ? 0.986 : 1
+    Behavior on scale { enabled: panel.theme.animations; NumberAnimation { duration: 110 } }
+    Behavior on border.color { enabled: panel.theme.animations; ColorAnimation { duration: 140 } }
 
+    AbstractButton {
+        id: cardAction
+        objectName: "openGearScanConfirmation"
+        contentItem: Item {}
+        background: null
+        anchors.fill: parent
+        visible: !panel.working && !panel.scoreError && !panel.result.canResume
+        enabled: visible && (panel.setupMode || panel.ready)
+        hoverEnabled: true
+        text: panel.setupMode ? "前往设备设置" : panel.onlineScoring ? "一键获取评分" : "获取装备"
+        HoverHandler { enabled: cardAction.enabled; cursorShape: Qt.PointingHandCursor }
+        onClicked: {
+            if (panel.setupMode)
+                panel.settingsRequested()
+            else
+                confirmation.openForScan(panel.onlineScoring)
+        }
+    }
+    Item {
+        anchors.fill: parent
+        anchors.margins: 2
+        clip: true
+        Canvas {
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.right: parent.right
+            anchors.rightMargin: -42
+            width: 265
+            height: width
+            opacity: 0.12
+            property color ink: panel.theme.accent
+            onInkChanged: requestPaint()
+            onPaint: {
+                const ctx = getContext("2d")
+                ctx.reset()
+                ctx.scale(width / 200, height / 200)
+                ctx.translate(100, 100)
+                ctx.rotate(Math.PI / 18)
+                ctx.strokeStyle = ink
+                ctx.lineWidth = 1.6
+                ctx.setLineDash([2, 5])
+                ctx.beginPath()
+                ctx.arc(0, 0, 91, 0, 2 * Math.PI)
+                ctx.stroke()
+                ctx.setLineDash([])
+                ctx.beginPath()
+                ctx.arc(0, 0, 77, 0, 2 * Math.PI)
+                ctx.stroke()
+                ctx.translate(-100, -100)
+                ctx.beginPath()
+                ctx.moveTo(36, 81)
+                ctx.lineTo(65, 46)
+                ctx.lineTo(135, 46)
+                ctx.lineTo(164, 81)
+                ctx.lineTo(100, 158)
+                ctx.closePath()
+                ctx.moveTo(36, 81)
+                ctx.lineTo(164, 81)
+                ctx.moveTo(65, 46)
+                ctx.lineTo(76, 81)
+                ctx.lineTo(100, 46)
+                ctx.lineTo(124, 81)
+                ctx.lineTo(135, 46)
+                ctx.moveTo(76, 81)
+                ctx.lineTo(100, 158)
+                ctx.lineTo(124, 81)
+                ctx.stroke()
+            }
+        }
+    }
     ColumnLayout {
         id: content
-        anchors.fill: parent
-        anchors.margins: 18
-        spacing: 10
-
+        anchors.verticalCenter: parent.verticalCenter
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.margins: 27
+        spacing: 11
+        RowLayout {
+            Layout.fillWidth: true
+            Rectangle {
+                radius: 15
+                implicitHeight: 30
+                implicitWidth: badge.implicitWidth + 24
+                color: Qt.alpha(panel.theme.surface, 0.86)
+                Row {
+                    id: badge
+                    anchors.centerIn: parent
+                    spacing: 7
+                    Rectangle {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 7
+                        height: 7
+                        radius: 4
+                        color: panel.working ? panel.theme.accent : panel.scoreError || panel.setupMode
+                               ? panel.theme.logWarning : panel.theme.success
+                    }
+                    UiText {
+                        theme: panel.theme
+                        font.pixelSize: 13
+                        font.weight: Font.DemiBold
+                        text: panel.scanning ? "第 " + Math.max(1, panel.result.step) + " / " + panel.result.steps + " 步"
+                            : panel.working ? "评分中" : panel.scoreError ? "可重试"
+                            : panel.configured ? "已就绪" : panel.needsConfiguration ? "待配置" : "检查中"
+                    }
+                }
+            }
+            Item { Layout.fillWidth: true }
+        }
         UiText {
             theme: panel.theme
-            text: "自动获取装备"
-            font.pixelSize: 17
-            font.weight: Font.DemiBold
+            text: panel.scanning ? panel.result.status : panel.working ? "正在获取百里评分"
+                : panel.scoreError ? (panel.score.phase === "failed" ? "评分未完成" : "已取消评分")
+                : panel.setupMode ? "先完成设备配置" : "从 MuMu 获取装备"
+            font.pixelSize: 28
+            font.weight: Font.Bold
+            wrapMode: Text.Wrap
+            Layout.fillWidth: true
             Accessible.role: Accessible.Heading
         }
         UiText {
             theme: panel.theme
-            text: "使用已安装且能扫描的 Fribbels，从选定的 MuMu 实例导出装备。"
-            color: theme.muted
+            visible: !!text
+            text: panel.setupMode ? "首次使用约需几分钟" : panel.scoreError || (panel.working && !panel.scanning)
+                ? "" : "MuMu · 实例 " + panel.devices.selected + (panel.working ? "" : "　 /　约 1–2 分钟")
+            font.weight: Font.DemiBold
+        }
+        UiText {
+            theme: panel.theme
+            text: panel.scanning ? panel.result.detail : panel.working || panel.scoreError ? panel.score.detail
+                : panel.setupMode ? (panel.environment.restartRequired ? "请重启 Windows 后重新检查环境。"
+                    : "自动获取需要先选好 MuMu 实例，并配置 Fribbels 扫描环境。")
+                : panel.onlineScoring ? "工具箱会导出 gear.txt，提交给百里并保存评分原图。"
+                : "使用 Fribbels 从选定的 MuMu 实例导出 gear.txt。"
+            visible: !!text
+            color: panel.scoreError ? theme.danger : theme.muted
             wrapMode: Text.Wrap
             Layout.fillWidth: true
         }
-        RowLayout {
+        LoadingProgress {
+            objectName: "gearScoringProgress"
+            theme: panel.theme
             Layout.fillWidth: true
-            spacing: 8
-            UiText {
-                theme: panel.theme
-                text: (panel.devices.selectedLabel || "未选择 MuMu 实例") + " · "
-                      + (panel.environment.checking ? "正在复检装备环境"
-                          : panel.environment.restartRequired ? "请重启 Windows 后复检"
-                          : panel.environment.ready ? "装备环境就绪"
-                          : "请在设置中完成 Fribbels、Java、Python 和 Npcap 配置")
-                color: theme.muted
-                wrapMode: Text.Wrap
-                Layout.fillWidth: true
-            }
-            ActionButton {
-                objectName: "gearSettingsButton"
-                theme: panel.theme
-                text: "设备设置"
-                appearance: "link"
-                endGlyph: "arrow"
-                onClicked: panel.settingsRequested()
-            }
+            visible: panel.working
+            indeterminate: !panel.scanning || !panel.result.step || panel.result.step === panel.result.steps
+            value: panel.result.step / Math.max(1, panel.result.steps)
         }
         UiText {
             theme: panel.theme
             text: panel.settings.error
-            visible: text.length > 0
+            visible: !!text
             color: theme.danger
             wrapMode: Text.Wrap
             Layout.fillWidth: true
-            Accessible.role: Accessible.AlertMessage
         }
         RowLayout {
             Layout.fillWidth: true
             spacing: 9
-
+            Layout.topMargin: 10
+            visible: !panel.scanning
             ActionButton {
-                objectName: "openGearScanConfirmation"
+                objectName: "cancelGearScoring"
                 theme: panel.theme
-                text: "确认获取装备"
+                text: "取消评分"
+                visible: panel.working
+                onClicked: panel.scorer.cancel()
+            }
+            ActionButton {
+                objectName: "retryGearScoring"
+                theme: panel.theme
+                text: "重试评分"
                 appearance: "primary"
-                endGlyph: "arrow"
-                enabled: panel.ready
-                onClicked: confirmation.open()
-            }
-            UiText {
-                theme: panel.theme
-                visible: panel.needsConfiguration
-                text: panel.environment.restartRequired ? "等待 Windows 重启后复检" : "装备环境未配置完成"
-                color: theme.logWarning
-                font.pixelSize: 13
-                wrapMode: Text.Wrap
-                Layout.fillWidth: true
+                visible: panel.scoreError
+                enabled: !panel.toolbox.busy
+                onClicked: panel.scorer.retry()
             }
             ActionButton {
-                objectName: "gearSetupRequiredButton"
                 theme: panel.theme
-                appearance: "link"
-                visible: panel.needsConfiguration
-                text: "前往设置"
-                onClicked: panel.settingsRequested()
+                text: "返回获取"
+                visible: panel.scoreError
+                onClicked: panel.scorer.dismissRetry()
             }
-            Item { visible: !panel.needsConfiguration; Layout.fillWidth: true }
+            Rectangle {
+                objectName: "startGearScanAndScore"
+                visible: cardAction.visible && panel.configured
+                implicitWidth: actionLabel.implicitWidth + 28
+                implicitHeight: 42
+                radius: 11
+                color: cardAction.down ? panel.theme.accentPressed
+                       : cardAction.hovered ? panel.theme.accentHover : panel.theme.accent
+                opacity: cardAction.enabled ? 1 : 0.55
+                Behavior on color { enabled: panel.theme.animations; ColorAnimation { duration: 120 } }
+                Row {
+                    id: actionLabel
+                    anchors.centerIn: parent
+                    spacing: 8
+                    UiText {
+                        theme: panel.theme
+                        color: theme.accentInk
+                        text: cardAction.text
+                        font.weight: Font.DemiBold
+                    }
+                    Icon { name: "arrow"; color: panel.theme.accentInk; anchors.verticalCenter: parent.verticalCenter }
+                }
+            }
         }
         UiText {
             objectName: "gearScanDetail"
             theme: panel.theme
             text: panel.result.detail.length > 0
                 ? panel.result.status + " · " + panel.result.detail : panel.result.status
-            visible: text.length > 0
+            visible: !panel.working && !panel.scoreError && text.length > 0
+                     && (panel.result.outcome === "pending" || panel.result.outcome === "failed")
+                     && !panel.result.path
             color: panel.result.outcome === "failed" ? theme.danger : theme.muted
             wrapMode: Text.Wrap
             Layout.fillWidth: true
@@ -130,6 +268,7 @@ Rectangle {
             theme: panel.theme
             text: "继续导出"
             visible: panel.result.canResume
+            enabled: !panel.scorer?.busy
             appearance: "primary"
             endGlyph: "arrow"
             onClicked: panel.toolbox.resumeGearExport()
@@ -137,7 +276,7 @@ Rectangle {
         UiText {
             theme: panel.theme
             text: panel.result.logPath
-            visible: text.length > 0 && (panel.result.outcome === "failed" || panel.result.outcome === "pending")
+            visible: !panel.working && !panel.scoreError && text.length > 0 && (panel.result.outcome === "failed" || panel.result.outcome === "pending")
             color: theme.muted
             font.pixelSize: 12
             elide: Text.ElideMiddle
@@ -150,10 +289,36 @@ Rectangle {
         objectName: "gearScanConfirmation"
         theme: panel.theme
         toolbox: panel.toolbox
-        preferredWidth: 490
-        title: "确认自动获取装备"
-        onOpened: cancel.forceActiveFocus(Qt.TabFocusReason)
-        onAccepted: panel.toolbox.startGearScan()
+        preferredWidth: 530
+        property bool withScore: false
+        title: panel.onlineScoring ? "确认获取装备并评分" : "确认自动获取装备"
+
+        function openForScan(score) {
+            withScore = score
+            noticeCountdown.prepare(panel.settings.waitComplete === false ? 8 : 0)
+            open()
+        }
+
+        onOpened: {
+            cancel.forceActiveFocus(Qt.TabFocusReason)
+            noticeCountdown.begin()
+        }
+        onAboutToHide: noticeCountdown.stop()
+        onAccepted: {
+            if (noticeCountdown.secondsRemaining !== 0)
+                return
+            if (withScore) {
+                panel.toolbox.allowGearScoring()
+                panel.toolbox.startGearScanAndScore()
+            } else {
+                panel.toolbox.startGearScan()
+            }
+        }
+
+        CountdownTimer {
+            id: noticeCountdown
+            onElapsed: panel.toolbox.completeGearScanWait()
+        }
 
         body: [
             UiText {
@@ -184,11 +349,70 @@ Rectangle {
                 color: theme.muted
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
+            },
+            UiText {
+                theme: panel.theme
+                visible: panel.onlineScoring
+                text: "选择「确认获取并评分」会将 gear.txt 提交给百里（e7bot.top）并保存评分图。「仅导出装备」只保存文件，不提交给百里。"
+                font.weight: Font.DemiBold
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            },
+            Rectangle {
+                objectName: "gearScanNetworkNotice"
+                Layout.fillWidth: true
+                implicitHeight: networkNotice.implicitHeight + 20
+                color: panel.theme.raised
+                border.color: panel.theme.line
+                radius: 10
+
+                ColumnLayout {
+                    id: networkNotice
+                    anchors.fill: parent
+                    anchors.leftMargin: 12
+                    anchors.rightMargin: 12
+                    anchors.topMargin: 10
+                    anchors.bottomMargin: 10
+                    spacing: 4
+
+                    UiText {
+                        theme: panel.theme
+                        text: "扫描前建议暂时关闭 VPN 或代理的 TUN 模式，以免影响 Fribbels 读取装备。"
+                        font.weight: Font.DemiBold
+                        wrapMode: Text.Wrap
+                        Layout.fillWidth: true
+                    }
+                    UiText {
+                        theme: panel.theme
+                        text: "如果 Fribbels 报错或扫不到装备，可以查阅官方 README 的排障说明。"
+                        color: panel.theme.muted
+                        wrapMode: Text.Wrap
+                        Layout.fillWidth: true
+                    }
+                    ActionButton {
+                        theme: panel.theme
+                        text: "查看 Fribbels 排障说明"
+                        appearance: "link"
+                        endGlyph: "arrow"
+                        onClicked: Qt.openUrlExternally("https://github.com/fribbels/Fribbels-Epic-7-Optimizer#automatic-importer-troubleshooting")
+                    }
+                }
             }
         ]
         footer: RowLayout {
             spacing: 8
-            Item { Layout.fillWidth: true }
+
+            UiText {
+                objectName: "gearScanCountdownLabel"
+                theme: panel.theme
+                text: noticeCountdown.secondsRemaining > 0 ? noticeCountdown.secondsRemaining + " 秒后可开始" : ""
+                color: panel.theme.muted
+                font.pixelSize: 12
+                elide: Text.ElideRight
+                Layout.fillWidth: true
+                Layout.leftMargin: 20
+                Layout.bottomMargin: 12
+            }
             ActionButton {
                 id: cancel
                 objectName: "cancelGearScanButton"
@@ -198,11 +422,23 @@ Rectangle {
                 onClicked: confirmation.reject()
             }
             ActionButton {
+                objectName: "exportGearOnlyButton"
+                theme: panel.theme
+                visible: panel.onlineScoring
+                text: "仅导出装备"
+                enabled: panel.ready && noticeCountdown.secondsRemaining === 0
+                Layout.bottomMargin: 12
+                onClicked: {
+                    confirmation.withScore = false
+                    confirmation.accept()
+                }
+            }
+            ActionButton {
                 objectName: "confirmGearScanButton"
                 theme: panel.theme
-                text: "开始获取"
+                text: panel.onlineScoring ? "确认获取并评分" : "开始获取"
                 appearance: "primary"
-                enabled: panel.ready
+                enabled: panel.ready && noticeCountdown.secondsRemaining === 0
                 Layout.rightMargin: 14
                 Layout.bottomMargin: 12
                 onClicked: confirmation.accept()

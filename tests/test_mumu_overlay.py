@@ -2,7 +2,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from app.mumu_overlay import (InstanceWindow, TaskOverlay, inside_corner, outside_geometry,
+from app.mumu_overlay import (InstanceWindow, TaskOverlay, WindowsOverlay, inside_corner, outside_geometry,
                               overlaps, overlay_geometry, parse_instance_window, result_capture_bounds)
 from bot.fribbels import GearScanStage
 
@@ -22,6 +22,15 @@ class OverlayInstanceTests(unittest.TestCase):
 
 
 class OverlayForegroundTests(unittest.TestCase):
+    def test_close_request_checks_the_window_owner_before_sending(self):
+        window = InstanceWindow(42, 0, 123)
+        native = SimpleNamespace(owns=Mock(return_value=False), _post=Mock(return_value=True))
+        self.assertFalse(WindowsOverlay.request_close(native, window))
+        native._post.assert_not_called()
+        native.owns.return_value = True
+        self.assertTrue(WindowsOverlay.request_close(native, window))
+        native._post.assert_called_once_with(window.main, 0x0010, 0, 0)
+
     def test_bookmark_focus_is_requested_only_when_the_startup_device_is_ready(self):
         mumu = InstanceWindow(30, 0, 10)
         overlay = SimpleNamespace(
@@ -48,6 +57,9 @@ class OverlayForegroundTests(unittest.TestCase):
         self.assertEqual(TaskOverlay._equipment_target(overlay), (fribbels, mumu))
         overlay._present_mumu.assert_not_called()
         overlay._gear_stage = GearScanStage.OPENING_GAME
+        self.assertEqual(TaskOverlay._equipment_target(overlay), (fribbels, mumu))
+        overlay._present_mumu.assert_called_once_with()
+        overlay._gear_stage = GearScanStage.SAVING + 1
         self.assertEqual(TaskOverlay._equipment_target(overlay), (fribbels, mumu))
         overlay._present_mumu.assert_called_once_with()
 

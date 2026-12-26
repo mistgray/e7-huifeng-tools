@@ -5,8 +5,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 from app.bookmarks import acquire_device_task_lock
+from bot.progress import Progress
 from app.gear_acquisition import GearScanWorker
 from bot.fribbels import GearExportPending, GearExportUnavailable, GearScanStage, PendingGearExport
+from bot.title import ServerMaintenance
 
 
 class GearScanWorkerTests(unittest.TestCase):
@@ -27,19 +29,27 @@ class GearScanWorkerTests(unittest.TestCase):
         finally:
             bookmark_lock.unlock()
 
+    def test_maintenance_is_reported_instead_of_retrying_or_leaving_pending_export(self):
+        message = "第七史诗服务器维护中，请在维护结束后重试。"
+        with patch("app.gear_acquisition.scan_equipment", side_effect=ServerMaintenance(message)) as scan:
+            self.worker.run()
+        scan.assert_called_once()
+        self.assertEqual(self.worker.result["detail"], message)
+        self.assertIsNone(self.worker.pending_export)
+
     def test_success_keeps_a_new_export_and_log_together(self):
         stages = []
         live_logs = []
         self.worker.updated.connect(stages.append)
         self.worker.logLine.connect(lambda source, line: live_logs.append((source, line)))
 
-        def fake_scan(config, executable, stop, log, *, progress, fribbels_ready, output_directory):
+        def fake_scan(config, executable, stop, log, *, progress, on_progress, fribbels_ready, output_directory):
             self.assertEqual(config["mumu_index"], 7)
             progress(GearScanStage.STARTING_SCAN)
             fribbels_ready(Mock(window="123456", window_pid=42))
-            log("[device] 启动 MuMu 实例 7 ...")
-            log("[device] 正在等待 MuMu ADB 就绪（实例 7）")
-            log("正在启动 Fribbels 扫描")
+            on_progress(Progress.DEVICE_START)
+            on_progress(Progress.ADB_WAIT)
+            on_progress(Progress.SCAN_START)
             progress(GearScanStage.SAVING)
             log("正在测试保存")
             destination = output_directory / "gear.txt"
@@ -66,7 +76,7 @@ class GearScanWorkerTests(unittest.TestCase):
     def test_resume_uses_same_task_directory_without_rescanning(self):
         scanner = Mock(window="123456", window_pid=42)
 
-        def pause(config, executable, stop, log, *, progress, fribbels_ready, output_directory):
+        def pause(config, executable, stop, log, *, progress, on_progress, fribbels_ready, output_directory):
             progress(GearScanStage.SAVING)
             raise GearExportPending(PendingGearExport(scanner, output_directory), "等待结果超时")
 

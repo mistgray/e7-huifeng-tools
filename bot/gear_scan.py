@@ -30,7 +30,7 @@ def open_all_equipment(bot, timeout=25):
     confirmed = False
     while time.monotonic() < deadline:
         bot._check_stop()
-        if not bot.snap():
+        if not bot.snap(deadline=deadline):
             confirmed = False
             bot._pause(.3)
             continue
@@ -81,6 +81,10 @@ def gear_count(path):
             export = json.load(stream)
     except (OSError, ValueError, RecursionError) as error:
         raise GearScanError("无法读取文件，请选择 Fribbels 导出的装备文件。") from error
+    return validate_gear_export(export)
+
+
+def validate_gear_export(export):
     items = export.get('items') if isinstance(export, dict) else None
     if not isinstance(items, list) or not items:
         raise GearScanError("文件里没有可读取的装备，请检查导出内容。")

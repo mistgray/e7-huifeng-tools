@@ -22,7 +22,7 @@ Item {
     property OnboardingBubble stagedBubble
     property Item targetItem
     property bool maskShown: false
-    property real maskOpacity: maskShown && !settingsPanelActive ? 1 : 0
+    property real maskOpacity: maskShown ? 1 : 0
     property bool scrollingBetweenSteps: false
     property bool nudgeOnPresent: false
     property bool imageExpanded: false
@@ -31,10 +31,6 @@ Item {
     property int side: 0
     property point dialogOrigin
     readonly property real dockHeight: dialogueVisible ? bottomDock(targetItem, dialogue) : 0
-    readonly property bool settingsPanelActive: dialogueVisible && dialogue.entry?.settingsPanel === true
-    readonly property bool settingsPanelReserved: settingsPanelActive && guide.cue?.settingsPanel === true
-    readonly property real settingsRightInset: settingsPanelReserved && width >= 920 ? dialogue.width + 2 * margin : 0
-    readonly property real settingsTopInset: settingsPanelReserved && width < 920 ? dialogue.height + 2 * margin : 0
     readonly property var shadePanels: [
         Qt.rect(0, 0, width, hole.y),
         Qt.rect(0, hole.y, hole.x, hole.height),
@@ -47,7 +43,7 @@ Item {
     readonly property int margin: 13
 
     objectName: "onboardingOverlay"
-    visible: !scrollingBetweenSteps && (maskShown || maskOpacity > 0)
+    visible: !guide.configuring && !scrollingBetweenSteps && (maskShown || maskOpacity > 0)
 
     Behavior on maskOpacity {
         enabled: overlay.theme.animations
@@ -131,8 +127,6 @@ Item {
         const limit = Math.max(0, viewport.contentHeight - (height - dock))
         if (dock > 0)
             return Math.max(0, Math.min(limit, top - margin))
-        if (item.objectName === "fribbelsProgramControls")
-            return Math.max(0, Math.min(limit, top - height * .26))
         if (top >= current && bottom <= current + height && placement(cutout(item), bubble).side)
             return current
 
@@ -185,8 +179,12 @@ Item {
             nudgeOnPresent = true
     }
 
+    function isFribbelsSetupTarget(name) {
+        return name === "fribbelsProgramControls" || name === "fribbelsDependencyRows"
+    }
+
     function bottomDock(item, bubble) {
-        if (!item || item.objectName !== "fribbelsDependencyRows")
+        if (!isFribbelsSetupTarget(item?.objectName))
             return 0
         const requiredHeight = Math.min(item.height, 250) + bubble.height + gap + 2 * margin
         return height < 440 && height < requiredHeight ? bubble.height + 2 * margin : 0
@@ -227,8 +225,6 @@ Item {
         const farY = Math.max(margin, height - cardHeight - margin)
         const nearX = Math.max(margin, Math.min(farX, box.x + (box.width - cardWidth) / 2))
         const nearY = Math.max(margin, Math.min(farY, box.y + (box.height - cardHeight) / 2))
-        if (bubble.entry?.settingsPanel)
-            return {side: 0, origin: Qt.point(farX, margin)}
         if (dock > 0)
             return {side: 0, origin: Qt.point((width - cardWidth) / 2, farY)}
         if (!box.width)
@@ -256,8 +252,6 @@ Item {
     onWidthChanged: Qt.callLater(measure)
     onHeightChanged: Qt.callLater(measure)
     onDockHeightChanged: Qt.callLater(measure)
-    onSettingsRightInsetChanged: Qt.callLater(measure)
-    onSettingsTopInsetChanged: Qt.callLater(measure)
 
     Timer {
         id: settle
@@ -372,7 +366,7 @@ Item {
         viewportHeight: overlay.height
         x: overlay.dialogOrigin.x
         y: overlay.dialogOrigin.y
-        width: Math.min(entry?.target === "fribbelsDependencyRows" && overlay.height < 440 ? 565 : implicitWidth,
+        width: Math.min(overlay.height < 440 && overlay.isFribbelsSetupTarget(entry?.target) ? 565 : implicitWidth,
                         Math.max(0, overlay.width - 2 * overlay.margin))
         height: implicitHeight
         visible: overlay.dialogueVisible && overlay.dialogue === guideBubble

@@ -22,6 +22,8 @@ APP_VERSION = "v3.15.1"
 LUCK_VERSION = "sample-adjusted-binomial-v1"
 _HISTORY_NORMAL = "status IN ('completed','stopped') AND error=''"
 _HISTORY_ENDED = "status IN ('completed','stopped','failed','interrupted')"
+# Keep records hidden if an earlier local build archived them.
+_HISTORY_VISIBLE = "id NOT IN (SELECT id FROM history_management WHERE deleted_batch IS NOT NULL)"
 
 
 def now():
@@ -82,6 +84,9 @@ class DataStore:
                 UNIQUE(run_id, item, cumulative_count)
             );
             CREATE INDEX IF NOT EXISTS runs_started ON runs(started_at);
+            CREATE TABLE IF NOT EXISTS history_management (
+                id TEXT PRIMARY KEY NOT NULL, pinned_at TEXT, deleted_batch TEXT
+            );
         """)
         self.connection.commit()
         self.app_log = self.root / "logs" / datetime.now().strftime("%Y-%m-%d") / (
@@ -89,10 +94,11 @@ class DataStore:
         self.recent = deque(maxlen=40)
         self.reconcile()
 
-    def include_simulation_history(self, path):
+    def include_simulation_history(self, path, *, writable=False):
         """Expose local simulation records to history queries without copying rows."""
         with self.lock:
-            self.connection.execute("ATTACH DATABASE ? AS demo", (Path(path).resolve().as_uri() + "?mode=ro",))
+            mode = "rw" if writable else "ro"
+            self.connection.execute("ATTACH DATABASE ? AS demo", (Path(path).resolve().as_uri() + f"?mode={mode}",))
             columns = {row[1] for row in self.connection.execute("PRAGMA demo.table_info(simulated_runs)")}
             stats = "stats_json" if "stats_json" in columns else "'{}'"
             self.connection.execute(f"""
@@ -205,15 +211,17 @@ class DataStore:
             date_filter = " AND julianday(started_at)>=julianday(?)"
             params.append((datetime.now().astimezone() - timedelta(days=days)).isoformat())
         base = ("mode IN ('real','simulation')" if include_simulation else "mode='real'") + date_filter
-        base += " AND " + (_HISTORY_ENDED if include_abnormal else _HISTORY_NORMAL)
+        base += " AND " + (_HISTORY_ENDED if include_abnormal else _HISTORY_NORMAL) + " AND " + _HISTORY_VISIBLE
         limit, offset = max(1, min(int(limit), 100)), max(0, int(offset))
         with self.history_snapshot():
             count = self.connection.execute(f"SELECT COUNT(*) FROM {self._history_source} WHERE " + base,
                                             params).fetchone()[0]
             rows = self.connection.execute(
                 "SELECT id,started_at,ended_at,status,error,refreshes,bookmarks,medals,gold,diamonds,minutes,"
-                f"evaluation_json,app_version,luck_version,source,log_path,mode FROM {self._history_source} WHERE " + base +
-                " ORDER BY julianday(started_at) DESC,id DESC LIMIT ? OFFSET ?",
+                f"evaluation_json,app_version,luck_version,source,log_path,mode,"
+                f"(SELECT pinned_at FROM history_management AS m WHERE m.id={self._history_source}.id) AS pinned_at "
+                f"FROM {self._history_source} WHERE " + base +
+                " ORDER BY pinned_at DESC,julianday(started_at) DESC,id DESC LIMIT ? OFFSET ?",
                 params + [limit, offset]).fetchall()
             summary = dict(self.connection.execute(
                 "SELECT COUNT(*) AS runs,COALESCE(SUM(refreshes),0) AS refreshes,"
@@ -237,7 +245,7 @@ class DataStore:
         if days:
             base += " AND julianday(started_at)>=julianday(?)"
             params.append((datetime.now().astimezone() - timedelta(days=days)).isoformat())
-        base += " AND " + (_HISTORY_ENDED if include_abnormal else _HISTORY_NORMAL)
+        base += " AND " + (_HISTORY_ENDED if include_abnormal else _HISTORY_NORMAL) + " AND " + _HISTORY_VISIBLE
         with self.history_snapshot():
             records = [dict(row) for row in self.connection.execute(
                 "SELECT id,started_at,mode,status,error,refreshes,bookmarks,medals,gold,diamonds,minutes,evaluation_json,stats_json "
@@ -250,7 +258,7 @@ class DataStore:
         with self.lock:
             row = self.connection.execute(
                 "SELECT * FROM runs WHERE mode='real' AND " + _HISTORY_ENDED
-                + " ORDER BY julianday(started_at) DESC,id DESC LIMIT 1").fetchone()
+                + " AND " + _HISTORY_VISIBLE + " ORDER BY julianday(started_at) DESC,id DESC LIMIT 1").fetchone()
         return dict(row) if row else None
 
     def _partial_history_counts(self, record, cutoff):
@@ -287,6 +295,35 @@ class DataStore:
                                           (run_id,)).fetchone()
         return dict(row) if row else None
 
+    def managed_history(self, run_id=None):
+        condition = " AND id=?" if run_id is not None else ""
+        params = (run_id,) if run_id is not None else ()
+        with self.lock:
+            return [dict(row) for row in self.connection.execute(
+                f"SELECT id,mode,log_path FROM {self._history_source} WHERE mode IN ('real','simulation') AND "
+                + _HISTORY_ENDED + " AND " + _HISTORY_VISIBLE + condition, params)]
+
+    def pin_history(self, run_id, pinned):
+        with self.lock, self.connection:
+            if not self.managed_history(run_id):
+                return False
+            self.connection.execute(
+                "INSERT INTO history_management(id,pinned_at) VALUES(?,?) "
+                "ON CONFLICT(id) DO UPDATE SET pinned_at=excluded.pinned_at",
+                (run_id, now() if pinned else None),
+            )
+        return True
+
+    def remove_history_records(self, run_ids):
+        with self.lock, self.connection:
+            real = [(run_id,) for run_id in run_ids if not run_id.startswith("demo-")]
+            demo = [(run_id[5:],) for run_id in run_ids if run_id.startswith("demo-")]
+            if demo:
+                self.connection.executemany("DELETE FROM demo.simulated_runs WHERE run_id=?", demo)
+            self.connection.executemany("DELETE FROM purchases WHERE run_id=?", real)
+            self.connection.executemany("DELETE FROM runs WHERE id=?", real)
+            self.connection.executemany("DELETE FROM history_management WHERE id=?", ((key,) for key in run_ids))
+
     def _history_path(self, relative):
         """单局删除只接受数据目录内部的普通路径，不跟随链接或目录联接。"""
         relative = Path(relative)
@@ -305,7 +342,7 @@ class DataStore:
         current.resolve().relative_to(root)
         return current
 
-    def _history_artifacts(self, record):
+    def history_artifacts(self, record):
         run_id = record['id']
         if not re.fullmatch(r'\d{8}-\d{6}-[0-9a-f]{8}', run_id):
             raise ValueError("本局编号不正确，未删除记录")
@@ -349,7 +386,7 @@ class DataStore:
                     return False
                 if row['status'] == 'running':
                     raise ValueError("运行中的刷取记录不能删除，请结束任务后重试")
-                files, directories = self._history_artifacts(dict(row))
+                files, directories = self.history_artifacts(dict(row))
                 for file in files:
                     file = self._history_path(file.relative_to(self.root.resolve()))
                     try:
@@ -364,6 +401,7 @@ class DataStore:
                         pass
                 self.connection.execute('DELETE FROM purchases WHERE run_id=?', (run_id,))
                 self.connection.execute('DELETE FROM runs WHERE id=?', (run_id,))
+                self.connection.execute('DELETE FROM history_management WHERE id=?', (run_id,))
                 self.connection.commit()
                 return True
             except BaseException:

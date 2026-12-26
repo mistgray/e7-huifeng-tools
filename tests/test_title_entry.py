@@ -9,7 +9,9 @@ from unittest.mock import Mock, patch
 from PIL import Image, ImageEnhance
 
 from bot.bot import BookmarkBot, BotStopped, ANNOUNCE, SHOP_MARKS, REFRESH_POPUP
-from bot.title import ResourcePatchUnavailable
+from bot.mumu import MuMuError
+from bot.progress import Progress
+from bot.title import ResourcePatch, ResourcePatchUnavailable, ServerMaintenance
 from bot.vision import rgb
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,7 +31,7 @@ class TitleEntryTests(unittest.TestCase):
         self.source = lambda:self.frame.copy() if self.frame is not None else None
         self.hook = lambda kind,position:True
         self.dev = SimpleNamespace(stop_event=threading.Event(),
-            screenshot=Mock(side_effect=lambda:self.source()), wait_foreground=Mock(return_value=True),
+            screenshot=Mock(side_effect=lambda **kwargs:self.source()), wait_foreground=Mock(return_value=True),
             tap=Mock(side_effect=lambda x,y,**kw:self.input('tap',(x,y))),
             back=Mock(side_effect=lambda:self.input('back',None)))
         self.bot = BookmarkBot(self.dev, ROOT / 'point_2026.lua',
@@ -97,6 +99,57 @@ class TitleEntryTests(unittest.TestCase):
                 frame.paste(template.convert('RGB'), (x + shift[0], y + shift[1]))
         return frame
 
+    def maintenance_frame(self, *features):
+        positions = {'title': (555, 464), 'reconnect': (129, 623)}
+        frame = self.popup.copy()
+        for feature in features:
+            with Image.open(ROOT / 'bot/templates' / ('maintenance_' + feature + '.png')) as template:
+                frame.paste(template.convert('RGB'), positions[feature])
+        return frame
+
+    def test_maintenance_needs_both_fixed_labels(self):
+        for frame in (self.maintenance_frame('title'), self.maintenance_frame('reconnect'),
+                      self.title, self.health, self.announcement, self.shop, self.signin,
+                      self.countdown, self.retry, self.disconnect, self.loading, self.popup,
+                      self.patch_frame('title', 'cancel', 'proceed')):
+            self.assertNotEqual(self.bot.classify_page(frame), 'maintenance')
+
+        confirmed = ImageEnhance.Brightness(self.maintenance_frame('title', 'reconnect')).enhance(.72)
+        self.assertEqual(self.bot.classify_page(confirmed), 'maintenance')
+
+    def test_maintenance_stops_each_navigation_path_before_sending_input(self):
+        self.frame = self.maintenance_frame('title', 'reconnect')
+        for navigation in (self.bot._wait_game_boot, self.bot._wait_announcement,
+                           self.bot._tap_until_lobby, self.bot.return_to_lobby):
+            with self.subTest(navigation=navigation.__name__):
+                with self.assertRaisesRegex(ServerMaintenance, '服务器维护中'):
+                    navigation()
+        self.assertEqual(self.actions, [])
+
+    def test_maintenance_finishes_run_with_reason_and_preserves_confirmed_counts(self):
+        self.frame = self.maintenance_frame('title', 'reconnect')
+        self.source = lambda: self.health if self.dev.screenshot.call_count == 1 else self.frame
+        self.bot.stats.refreshes = 7
+        self.bot.stats.spent_diamond = 21
+        with patch.object(self.bot, '_restart_game') as restart:
+            result = self.bot._run()
+        self.assertIn('服务器维护中', self.bot.end_reason)
+        self.assertEqual((result.refreshes, result.spent_diamond), (7, 21))
+        self.assertEqual(self.actions, [])
+        self.assertIn('[nav] 等待公告：服务器维护中', self.logs)
+        restart.assert_not_called()
+
+    def test_unconfirmed_instance_status_does_not_restart_mumu_and_reports_adb_error(self):
+        self.dev.wait_foreground.return_value = False
+        self.dev.instance_info = Mock(return_value={})
+        self.dev.launch = Mock()
+        self.dev.launch_game = Mock(side_effect=MuMuError("无法确认 MuMu ADB 连接", "连接失败"))
+        self.bot._run()
+        self.dev.launch.assert_not_called()
+        self.dev.launch_game.assert_called_once()
+        self.assertEqual(self.bot.end_reason, "无法确认 MuMu ADB 连接")
+        self.assertFalse(self.actions)
+
     def test_patch_takes_priority_over_title_and_requires_both_buttons(self):
         partial = self.patch_frame('title', 'proceed')
         self.assertEqual(self.bot.classify_page(partial), 'patch_wait')
@@ -108,6 +161,8 @@ class TitleEntryTests(unittest.TestCase):
         self.assertEqual(self.bot.classify_page(self.title), 'title')
 
     def test_boot_handles_patch_then_waits_through_both_progress_pages(self):
+        events = []
+        self.bot.on_progress = lambda event, detail: events.append((event, detail))
         popup = self.patch_frame('title', 'cancel', 'proceed')
         download = self.patch_frame('downloading')
         apply = self.patch_frame('applying')
@@ -127,9 +182,61 @@ class TitleEntryTests(unittest.TestCase):
 
         self.source = source
         self.assertTrue(self.bot._wait_game_boot())
+        self.assertIn((Progress.PATCH, "正在下载游戏资源"), events)
+        self.assertIn((Progress.PATCH, "正在安装游戏补丁"), events)
+        self.assertIn((Progress.PATCH_DONE, ""), events)
         self.assertEqual([(a['page'], a['position']) for a in self.actions],
                          [('patch_confirm', (772, 545)), ('title', (200, 660))])
         self.dev.back.assert_not_called()
+
+    def test_warm_start_long_patch_does_not_restart_after_reaching_shop(self):
+        startup = self.popup.copy()
+        with Image.open(ROOT / 'bot/templates/startup.png') as icon:
+            startup.paste(icon, (640 - icon.width // 2, 360 - icon.height // 2))
+        self.assertEqual(self.bot.classify_page(startup), 'startup')
+        download = self.patch_frame('downloading')
+
+        def source():
+            if self.dev.screenshot.call_count == 1:
+                return startup.copy()
+            if self.clock < 145:
+                if self.clock > 1:
+                    self.clock = 145  # Skip repetitive download frames.
+                return download.copy()
+            return (self.shop if self.actions else self.title).copy()
+
+        self.source = source
+        self.bot._restart_game = Mock(return_value=False)
+        self.assertTrue(self.bot.ensure_ready())
+        self.bot._restart_game.assert_not_called()
+        self.assertGreater(self.clock, self.bot.cfg["soft_recover_deadline"])
+
+    def test_cold_start_reports_game_before_launch_and_shop_only_after_loading(self):
+        events = []
+        self.bot.on_progress = lambda event, detail="": events.append(event)
+        self.dev.wait_foreground.return_value = False
+        self.dev.instance_info = Mock(return_value={"is_process_started": True})
+        self.dev.launch_game = Mock(side_effect=lambda: events.append("launch") or True)
+        self.frame = self.shop
+        self.assertTrue(self.bot.ensure_ready())
+        self.assertEqual(events[:3], [Progress.GAME_START, "launch", Progress.SHOP])
+
+    def test_loading_pages_do_not_announce_shop(self):
+        events = []
+        self.bot.on_progress = lambda event, detail="": events.append(event)
+        self.bot.snap()
+        for page in ("startup", "health", "white", "title", "unknown", "lobby"):
+            with patch.object(self.bot, "classify_page", return_value=page):
+                self.bot._nav_page("恢复商店")
+            self.assertEqual(events, [Progress.SHOP] if page == "lobby" else [])
+
+    def test_stuck_startup_does_not_extend_recovery(self):
+        self.bot._restart_game = Mock(return_value=False)
+        with (patch.object(self.bot, '_nav_page', return_value='startup'),
+              patch.object(self.bot, '_wait_game_boot', side_effect=lambda timeout: self.pause(timeout)) as boot):
+            self.assertFalse(self.bot.ensure_ready())
+        self.assertEqual(boot.call_count, 2)
+        self.bot._restart_game.assert_called_once()
 
     def test_stuck_patch_fails_without_generic_navigation(self):
         self.frame = self.patch_frame('title', 'cancel', 'proceed')
@@ -143,8 +250,35 @@ class TitleEntryTests(unittest.TestCase):
         self.frame = self.patch_frame('downloading')
         self.bot.snap()
         with self.assertRaisesRegex(ResourcePatchUnavailable, '等待游戏补丁超时'):
-            self.bot._wait_resource_patch('patch_download', timeout=1)
+            self.bot._wait_resource_patch('patch_download', progress_timeout=1)
         self.assertEqual(self.actions, [])
+        self.assertEqual(self.clock, 1)
+
+    def test_large_patch_has_a_fresh_budget_after_calculating_size(self):
+        def page(_stage):
+            if self.clock < 182:
+                return 'patch_wait'
+            if self.clock < 184:
+                return 'patch_confirm'
+            if 400 <= self.clock < 401:
+                return 'title'  # Brief flashes during download aren't completion.
+            if self.clock < 744:
+                return 'patch_download'
+            if self.clock < 754:
+                return 'patch_install'
+            return 'title'
+
+        with (patch.object(self.bot, 'snap', return_value=True),
+              patch.object(self.bot, '_nav_page', side_effect=page),
+              patch.object(self.bot, '_nav_input') as click,
+              patch('bot.bot.detect_resource_patch', return_value=ResourcePatch('patch_confirm', (772, 545)))):
+            self.bot._wait_resource_patch('patch_wait')
+        click.assert_called_once()
+        self.assertGreaterEqual(self.clock, 756)
+        self.assertEqual([line for line in self.logs if line.startswith('[patch]')], [
+            '[patch] 正在等待补丁下载量', '[patch] 正在确认游戏补丁',
+            '[patch] 正在下载游戏资源', '[patch] 正在安装游戏补丁',
+        ])
 
     def test_any_two_features_identify_page_including_prompt_dark_phase(self):
         for missing in ((),('age',),('control',),('prompt',)):

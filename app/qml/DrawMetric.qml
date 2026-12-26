@@ -10,6 +10,7 @@ ColumnLayout {
     property int refreshes: 0
     property real referenceRate: 0
     property bool animateGains: false
+    property real displayProgress: 1
     property int iconSize: 30
     property int numberSize: 29
     readonly property string observedRate: refreshes > 0
@@ -17,18 +18,23 @@ ColumnLayout {
         : "—"
     property var previousAmount
     property real rewardAccent: 0
+    property real ripple: 1
     readonly property color rewardColor: currency === "medal" ? theme.logMedal : theme.logBookmark
 
     Layout.maximumWidth: Number.POSITIVE_INFINITY
     spacing: 4
 
     onAmountChanged: {
-        if (animateGains && theme.animations && previousAmount !== undefined && amount > previousAmount)
-            gain.restart()
+        if (animateGains && theme.animations && previousAmount !== undefined && amount > previousAmount && !gain.running) {
+            gain.start()
+            wave.start()
+        }
         previousAmount = amount
     }
     onAnimateGainsChanged: {
         if (!animateGains) {
+            wave.stop()
+            ripple = 1
             gain.stop()
             number.scale = 1
             rewardAccent = 0
@@ -56,12 +62,12 @@ ColumnLayout {
             }
             Rectangle {
                 anchors.centerIn: parent
-                width: metric.iconSize * (1.05 + .18 * (1 - metric.rewardAccent))
+                width: metric.iconSize * (0.75 + 1.63 * metric.ripple)
                 height: width
                 radius: width / 2
                 color: "transparent"
                 border.color: metric.rewardColor
-                opacity: .45 * metric.rewardAccent
+                opacity: .78 * (1 - metric.ripple)
                 visible: metric.theme.expressive
             }
         }
@@ -82,7 +88,7 @@ ColumnLayout {
                     objectName: metric.objectName + "Amount"
                     theme: metric.theme
                     text: metric.amount === undefined ? "—"
-                        : Number(metric.amount).toLocaleString(Qt.locale("zh_CN"), "f",
+                        : Number(metric.displayProgress < 1 ? Math.round(metric.amount * metric.displayProgress) : metric.amount).toLocaleString(Qt.locale("zh_CN"), "f",
                             Number.isInteger(metric.amount) ? 0 : 2)
                     transformOrigin: Item.BottomLeft
                     color: Qt.tint(theme.ink, Qt.alpha(metric.rewardColor, .68 * metric.rewardAccent))
@@ -105,7 +111,7 @@ ColumnLayout {
         objectName: metric.objectName + "Rate"
         theme: metric.theme
         visible: metric.referenceRate > 0
-        text: "实际 " + metric.observedRate + "  /  参考 "
+        text: "爆率 " + metric.observedRate + "  /  参考 "
               + Number((metric.referenceRate * 100).toFixed(4)) + "%"
         color: theme.muted
         font.pixelSize: 12
@@ -113,6 +119,11 @@ ColumnLayout {
         Layout.fillWidth: true
     }
 
+    NumberAnimation {
+        id: wave
+        target: metric; property: "ripple"; from: 0; to: 1
+        duration: 430; easing.type: Easing.OutQuad
+    }
     SequentialAnimation {
         id: gain
         ParallelAnimation {

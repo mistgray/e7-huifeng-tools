@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from app.bookmarks import BookmarkRequest, BookmarkWorker, bookmark_evaluation, read_bookmark_history
+from bot.progress import Progress
 from bot.history import evaluate
 from bot.records import DataStore
 
@@ -29,8 +30,8 @@ class BookmarkWorkerTests(unittest.TestCase):
     def test_fast_start_fallback_is_reported_with_subsequent_progress(self):
         received = Mock()
         self.worker.updated.connect(received)
-        self.worker._on_log("[fast] 正在核对天空石余额")
-        self.worker._on_log("[!] 快速刷取开启失败，本局使用普通模式: 无法可靠识别天空石余额")
+        self.worker._on_progress(Progress.FAST_CHECK)
+        self.worker._on_progress(Progress.FAST_DISABLED)
         self.worker._confirmed({"refreshes": 1, "bookmarks": 0, "medals": 0})
         self.assertEqual([entry.args[0]["status"] for entry in received.call_args_list],
                          ["正在核对天空石余额", "快刷未就绪 · 改用普通模式", "正在刷取秘密商店 · 普通模式"])
@@ -38,14 +39,14 @@ class BookmarkWorkerTests(unittest.TestCase):
     def test_store_startup_and_network_recovery_publish_distinct_statuses(self):
         received = Mock()
         self.worker.updated.connect(received)
-        self.worker._on_log("[nav] 恢复商店：大厅")
+        self.worker._on_progress(Progress.SHOP)
         self.worker._shop_ready()
-        self.worker._on_log("[nav] 恢复商店：网络重连倒计时或等待提示")
-        self.worker._on_log("[network] 尚未识别到可点击重试提示，继续等待网络重连")
-        self.worker._on_log("[network] 服务器连接已中断，重新连接游戏")
-        self.worker._on_log("[device] 正在重新连接模拟器 ...")
-        self.worker._on_log("[boot] 恢复失败, 正在重启游戏 ...")
-        self.worker._on_log("[nav] 恢复商店：大厅")
+        self.worker._on_log("[nav] 恢复商店：大厅")  # Log text alone must not change the overlay.
+        self.worker._on_progress(Progress.NETWORK_WAIT)
+        self.worker._on_progress(Progress.NETWORK_RETRY)
+        self.worker._on_progress(Progress.ADB_RECONNECT)
+        self.worker._on_progress(Progress.GAME_RESTART)
+        self.worker._on_progress(Progress.SHOP)
         self.worker._confirmed({"refreshes": 1, "bookmarks": 0, "medals": 0})
         self.assertEqual([entry.args[0]["status"] for entry in received.call_args_list], [
             "正在打开秘密商店", "正在刷取秘密商店", "等待游戏网络重连",
@@ -66,8 +67,11 @@ class BookmarkWorkerTests(unittest.TestCase):
             bot.end_status, bot.end_reason = "completed", ""
             bot.stats = SimpleNamespace(as_dict=lambda: stats)
             def publish():
+                bot.on_progress(Progress.GAME_START)
+                bot.on_progress(Progress.SHOP)
                 bot.on_run_ready()
                 session = bot_type.call_args.kwargs["cfg"]["session"]
+                bot.on_progress(Progress.SLOW_RESPONSE, "刷新结果")
                 session.log("[!] 游戏响应较慢，继续等待刷新结果")
                 session.snapshot(stats)
             bot.run.side_effect = publish
@@ -78,7 +82,7 @@ class BookmarkWorkerTests(unittest.TestCase):
             self.worker.logLine.connect(lambda source, line: live_logs.append((source, line)))
             with self.assertLogs(level="ERROR"):
                 self.worker.run()
-            self.assertIs(device.stop_event, self.worker.stop_event)
+            self.assertIs(device_type.call_args.kwargs["stop_event"], self.worker.stop_event)
             device.wait_for_adb.assert_called_once()
             self.assertEqual(device_type.call_args.kwargs["index"], 7)
             self.assertFalse(bot_type.call_args.kwargs["cfg"]["fast_mode"])
@@ -89,6 +93,10 @@ class BookmarkWorkerTests(unittest.TestCase):
         log_path, = self.root.glob("logs/*/*.log")
         self.assertIn("游戏响应较慢", log_path.read_text(encoding="utf-8"))
         updates = [call.args[0] for call in received.call_args_list]
+        self.assertEqual([item["status"] for item in updates[:6]], [
+            "正在启动 MuMu", "正在连接 MuMu", "正在检查游戏状态",
+            "正在启动第七史诗", "正在打开秘密商店", "正在刷取秘密商店",
+        ])
         self.assertIn({"status": "响应较慢 · 等待刷新结果"}, updates)
         self.assertIn({"status": "正在连接 MuMu", "deviceReady": True}, updates)
         self.assertEqual(updates[-1]["status"], "正在刷取秘密商店")

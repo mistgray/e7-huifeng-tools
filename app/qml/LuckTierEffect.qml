@@ -36,15 +36,25 @@ Item {
     onCanSweepChanged: Qt.callLater(replaySweep)
     onTierChanged: Qt.callLater(replaySweep)
 
-    ParallelAnimation {
+    SequentialAnimation {
         id: sweepAnimation
-        NumberAnimation { target: effect; property: "sweepX"; from: -.18; to: 1.16; duration: 810; easing.type: Easing.InOutQuad }
-        SequentialAnimation {
-            NumberAnimation {
-                target: effect; property: "sweep"; to: effect.theme.dark ? .78 : .86
-                duration: 235; easing.type: Easing.OutCubic
-            }
-            NumberAnimation { target: effect; property: "sweep"; to: 0; duration: 575; easing.type: Easing.InOutCubic }
+        PauseAnimation { duration: 420 }
+        PropertyAction { target: effect; property: "sweep"; value: 1 }
+        NumberAnimation {
+            target: effect; property: "sweepX"; from: -.5; to: 1.5
+            duration: 960; easing.type: Easing.InOutSine
+        }
+        PropertyAction { target: effect; property: "sweep"; value: 0 }
+    }
+    Repeater {
+        model: effect.animated && effect.superTier && effect.sweepEnabled && effect.intensity === 1 ? 2 : 0
+        Icon {
+            required property int index
+            name: "sparkle"; width: 14 - index*2; height: width
+            x: index ? 2 : effect.width - 17; y: index ? effect.height - 6 : -7
+            color: effect.theme.dark ? Qt.lighter(effect.tone,1.6) : effect.tone
+            opacity: Math.pow(Math.max(0, (index ? effect.breath : 1-effect.breath)*2-1),2)
+            scale: opacity; rotation: 30*opacity
         }
     }
 
@@ -91,7 +101,7 @@ Item {
         sourceComponent: Shape {
             id: shine
             readonly property real center: width * effect.sweepX
-            readonly property real band: Math.max(22, Math.min(effect.theme.dark ? 42 : 38, width * .43))
+            readonly property real band: Math.max(24, width * .56)
             readonly property color reflection: Qt.tint(effect.tone, Qt.alpha("#fffafa", effect.theme.dark ? .67 : .83))
             preferredRendererType: Shape.CurveRenderer
 
@@ -101,9 +111,9 @@ Item {
                     x1: shine.center - shine.band / 2; y1: shine.height * .71
                     x2: shine.center + shine.band / 2; y2: shine.height * .30
                     GradientStop { position: 0; color: Qt.alpha(effect.tone, 0) }
-                    GradientStop { position: .23; color: Qt.alpha(effect.tone, effect.theme.dark ? .16 : .22) }
-                    GradientStop { position: .52; color: Qt.alpha(shine.reflection, effect.theme.dark ? .56 : .66) }
-                    GradientStop { position: .78; color: Qt.alpha(shine.reflection, effect.theme.dark ? .17 : .23) }
+                    GradientStop { position: .36; color: Qt.alpha(effect.tone, effect.theme.dark ? .28 : .38) }
+                    GradientStop { position: .52; color: Qt.alpha(shine.reflection, effect.theme.dark ? .52 : .78) }
+                    GradientStop { position: .68; color: Qt.alpha(effect.tone, .31) }
                     GradientStop { position: 1; color: Qt.alpha(effect.tone, 0) }
                 }
                 PathRectangle { width: shine.width; height: shine.height; radius: effect.cornerRadius }

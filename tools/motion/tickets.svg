@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="200" viewBox="0 0 240 200">
+<defs>
+<linearGradient id="card" x2="0.8" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#dcd5ff"/></linearGradient>
+<linearGradient id="purple" x2="0.7" y2="1"><stop stop-color="#beafff"/><stop offset="1" stop-color="#6542bc"/></linearGradient>
+<linearGradient id="gold" x2="0.4" y2="1"><stop stop-color="#fff1ba"/><stop offset="1" stop-color="#ffa84a"/></linearGradient>
+</defs>
+<ellipse cx="120" cy="171" rx="75" ry="9" fill="#301567" opacity=".14"/>
+<g transform="rotate(17 143 100)">
+<rect x="98" y="32" width="90" height="130" rx="13" fill="#492490" opacity=".55"/>
+<rect x="98" y="27" width="90" height="130" rx="13" fill="url(#purple)" stroke="#d4c7ff" stroke-width="2"/>
+<rect x="106" y="35" width="74" height="114" rx="9" fill="none" stroke="#e9dfff"/>
+</g>
+<g transform="rotate(-14 100 92)">
+<rect x="54" y="27" width="94" height="134" rx="14" fill="#7356c5"/>
+<rect x="54" y="22" width="94" height="134" rx="14" fill="url(#card)" stroke="#fff" stroke-width="2"/>
+<path d="M79 22h44v76l-22-15-22 15z" fill="url(#purple)"/>
+<path d="M101 36l4 13 12 5-12 4-4 13-4-13-12-4 12-5z" fill="white"/>
+<path d="M72 114h58m-58 12h40" stroke="#b2a2eb" stroke-width="5" stroke-linecap="round"/>
+</g>
+<circle cx="168" cy="139" r="27" fill="#bf692a"/>
+<circle cx="168" cy="136" r="27" fill="url(#gold)" stroke="#fff3c7" stroke-width="2"/>
+<circle cx="168" cy="136" r="21" fill="none" stroke="#d88632"/>
+<path d="M168 119l5 12 11 5-11 5-5 12-5-12-11-5 11-5z" fill="#fff6ce"/>
+<path fill="#ffdb8e" d="M34 75l3 11 10 3-10 3-3 11-3-11-10-3 10-3zM194 9l3 11 10 3-10 3-3 11-3-11-10-3 10-3z"/>
+</svg>

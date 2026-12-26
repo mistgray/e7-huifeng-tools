@@ -68,8 +68,17 @@ def _item(name, state, status, detail, *, needs_download=False):
 
 
 def _check_fribbels(executable):
-    checked = executable or next((str(file) for file in chain(_registered_programs(), _common_programs())
-                                  if fribbels_program(file)), "")
+    if not executable:
+        incomplete = None
+        for file in chain(_registered_programs(), _common_programs()):
+            if fribbels_program(file):
+                item, checked = _check_fribbels(str(file))
+                if checked:
+                    return item, checked
+                incomplete = item
+        if incomplete:
+            return incomplete, ""
+    checked = executable
     if not fribbels_program(checked):
         return _item("Fribbels", "warning", "未找到", "请选择已安装的 FribbelsE7Optimizer.exe。",
                      needs_download=True), ""

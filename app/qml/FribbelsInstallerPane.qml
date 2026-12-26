@@ -5,6 +5,7 @@ import QtQuick.Layouts
 
 ColumnLayout {
     id: pane
+    signal planRequested(string mode)
     signal locateRequested
     signal chooseProgramRequested
     required property Theme theme
@@ -20,7 +21,7 @@ ColumnLayout {
     readonly property bool ready: packageInfo.phase === "ready"
     readonly property bool automatic: packageInfo.canInstall && allowAutomatic
     readonly property bool archive: packageInfo.file.endsWith(".zip")
-    readonly property bool canPrepare: !active && (!packageInfo.installed || needsDownload)
+    readonly property bool canPrepare: !active && needsDownload && !packageInfo.installed
     spacing: 7
 
     UiText {
@@ -42,14 +43,15 @@ ColumnLayout {
         Accessible.role: pane.packageInfo.phase === "failed" || pane.packageInfo.installFailed
             ? Accessible.AlertMessage : Accessible.StaticText
     }
-    ProgressBar {
+    LoadingProgress {
+        objectName: "installerProgress" + pane.componentName
+        theme: pane.theme
         visible: pane.active
         Layout.fillWidth: true
         from: 0
         to: pane.packageInfo.size
         value: pane.packageInfo.received || 0
-        indeterminate: (value === 0 || pane.packageInfo.phase === "installing") && pane.theme.animations
-        palette.highlight: pane.theme.accent
+        indeterminate: value === 0 || pane.packageInfo.phase === "installing"
         Accessible.name: pane.componentName + " 安装包下载进度"
     }
     RowLayout {
@@ -66,13 +68,13 @@ ColumnLayout {
                 : pane.automatic ? "自动安装" : pane.archive ? "打开安装包文件夹" : "打开安装包"
             onClicked: {
                 if (!pane.ready)
-                    pane.installers.download(pane.componentName, pane.automatic)
+                    pane.planRequested(pane.automatic ? "auto" : "download")
                 else if (pane.automatic)
-                    pane.installers.install(pane.componentName)
+                    pane.planRequested("install")
                 else if (pane.archive)
                     pane.installers.openCacheFolder()
                 else
-                    pane.installers.openInstaller(pane.componentName)
+                    pane.planRequested("open")
             }
         }
         ActionButton {
@@ -81,7 +83,7 @@ ColumnLayout {
             visible: pane.canPrepare && pane.ready && pane.automatic && !pane.archive
             enabled: !pane.downloads.active && !pane.taskBusy
             text: "打开安装包"
-            onClicked: pane.installers.openInstaller(pane.componentName)
+            onClicked: pane.planRequested("open")
         }
         ActionButton {
             theme: pane.theme
@@ -89,7 +91,7 @@ ColumnLayout {
             visible: pane.componentName === "Fribbels" && pane.canPrepare && pane.ready && !pane.archive
             enabled: !pane.downloads.active && !pane.taskBusy
             text: "下载并部署"
-            onClicked: pane.installers.download(pane.componentName)
+            onClicked: pane.planRequested("deploy")
         }
         ActionButton {
             theme: pane.theme

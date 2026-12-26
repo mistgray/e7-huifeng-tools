@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="200" viewBox="0 0 240 200">
+<defs>
+<linearGradient id="face" x2=".4" y2="1"><stop stop-color="#faf7ff"/><stop offset="1" stop-color="#9980ee"/></linearGradient>
+<linearGradient id="side" x2=".7" y2="1"><stop stop-color="#7854d3"/><stop offset="1" stop-color="#392281"/></linearGradient>
+</defs>
+<ellipse cx="122" cy="169" rx="62" ry="8" fill="#381377" opacity=".15"/>
+<g transform="rotate(10 120 96)">
+<path d="M40 76l34-39h92l34 39-80 86z" fill="url(#side)" stroke="#e1ccff" stroke-width="3" stroke-linejoin="round"/>
+<path d="M40 76l34-39 14 39z" fill="#a28ce6"/>
+<path d="M74 37h46L88 76z" fill="#e7dfff"/>
+<path d="M120 37L88 76h64z" fill="#b6a1ff"/>
+<path d="M120 37h46l-14 39z" fill="#faf4ff"/>
+<path d="M166 37l34 39h-48z" fill="#9980ee"/>
+<path d="M40 76h48l32 86z" fill="#7355c7"/>
+<path d="M88 76h64l-32 86z" fill="url(#face)"/>
+<path d="M40 76h160M74 37l14 39 32 86 32-86 14-39" stroke="#fff" opacity=".72" fill="none" stroke-width="2"/>
+</g>
+<path d="M64 15l5 16 16 6-16 5-5 16-5-16-16-5 16-6zM182 112l4 12 12 4-12 4-4 12-4-12-12-4 12-4z" fill="#fff"/>
+<path d="M190 30l3 9 9 3-9 3-3 9-3-9-9-3 9-3z" fill="#ffc573"/>
+</svg>

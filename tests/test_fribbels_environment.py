@@ -20,7 +20,10 @@ class FribbelsEnvironmentTests(unittest.TestCase):
                 file = root / relative
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.touch()
-            with patch.object(environment, "_registered_programs", return_value=iter([program])):
+            partial = root / "incomplete" / environment.PROGRAM_NAME
+            partial.parent.mkdir()
+            partial.touch()
+            with patch.object(environment, "_registered_programs", return_value=iter([partial, program])):
                 item, checked = environment._check_fribbels("")
             self.assertEqual((item["state"], checked), ("ready", str(program)))
 

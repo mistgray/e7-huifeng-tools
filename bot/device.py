@@ -24,6 +24,7 @@ import re
 import subprocess
 import time
 from pathlib import Path
+from .progress import Progress, report
 from .mumu import MuMuError, installation_files, read_instances, run_manager
 from .process import ProcessCancelled, run_captured
 from .timing import measured
@@ -38,6 +39,12 @@ MUMU_LAUNCH_COMMAND_TIMEOUT = 10
 MUMU_STATE_QUERY_TIMEOUT = 3
 MUMU_PROCESS_START_GRACE = 15
 MUMU_STATUS_UNAVAILABLE_TIMEOUT = 15
+ADB_RECOVERY_TIMEOUT = 30
+ADB_PROBE_TIMEOUT = 3
+ADB_CAPTURE_TIMEOUT = 30
+ADB_CAPTURE_COMMAND_TIMEOUT = 10
+GAME_START_COMMAND_TIMEOUT = 10
+_FOCUS_PACKAGE = re.compile(rb"(?m)^\s*mCurrentFocus\s*[=:]\s*Window\{[^\r\n]*?\s([\w.]+\.[\w.]+)/")
 
 
 def rand_sleep(lo, hi):
@@ -114,6 +121,7 @@ class Device:
             if remaining <= 0:
                 break
             if not attempt:
+                report(self, Progress.DEVICE_START)
                 self.log("[device] 启动 MuMu 实例 %d ..." % self.index)
             self._run_mgr(["control", "-v", str(self.index), "launch"],
                           timeout=min(MUMU_LAUNCH_COMMAND_TIMEOUT, remaining))
@@ -122,6 +130,7 @@ class Device:
             except MuMuError as error:
                 if attempt or error.status not in ("MuMu 启动中断", "MuMu 未启动"):
                     raise
+                report(self, Progress.DEVICE_RETRY)
                 self.log("[device] 正在重试启动 MuMu 实例 %d（1/1） · %s" % (self.index, error.status))
         raise MuMuError("等待 MuMu 安卓启动超时，请检查所选实例。", "MuMu 启动超时")
 
@@ -169,20 +178,24 @@ class Device:
                 return True
         return False
 
-    def port(self, timeout=90):
+    def port(self, timeout=90, *, fallback=None):
         info = self.instance_info(timeout=timeout)
-        return int(info.get("adb_port") or (16384 + 32 * self.index))
+        try:
+            port = int(info.get("adb_port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        return port if 0 < port <= 65535 else fallback or (16384 + 32 * self.index)
 
     # -------------------------------------------------- adb 连接 (自愈)
 
-    def _adb_result(self, args, timeout=40):
+    def _adb_result(self, args, timeout=40, *, interruptible=False):
         """保留命令成功状态与原始输出，供截图失败时判断后续动作。"""
         if not self.adb_path:
             raise RuntimeError("adb.exe 不存在")
         command = [str(self.adb_path)] + args
         options = {"stderr": subprocess.STDOUT, "env": self._adb_env, "creationflags": _NO_WINDOW}
         try:
-            if self._interruptible_adb:
+            if interruptible or self._interruptible_adb:
                 p = run_captured(command, timeout=timeout, stop_event=self.stop_event, **options)
             else:
                 p = subprocess.run(command, stdout=subprocess.PIPE, timeout=timeout, **options)
@@ -190,17 +203,19 @@ class Device:
         except (subprocess.TimeoutExpired, ProcessCancelled):
             return False, b""
 
-    def _adb(self, args, timeout=40, binary=False):
-        _, output = self._adb_result(args, timeout)
-        return output if binary else output.decode("utf-8", "replace")
+    def _remaining(self, deadline):
+        return 0 if self._stop_requested() else max(0, deadline - time.monotonic())
 
-    @measured("operations", "connection")
+    def _adb_before(self, args, deadline, limit=ADB_PROBE_TIMEOUT):
+        timeout = min(limit, self._remaining(deadline))
+        if timeout <= 0:
+            return False, b""
+        ok, output = self._adb_result(args, timeout=timeout, interruptible=True)
+        return (ok, output) if self._remaining(deadline) else (False, b"")
+
     def connect(self):
-        """建立 adb 连接。返回 True/False。"""
-        self._adb(["start-server"], timeout=30)
-        self.serial = "127.0.0.1:%d" % self.port()
-        self._adb(["connect", self.serial], timeout=30)
-        return self._device_state(self._adb(["devices"])) == "device"
+        """建立并验证所选实例的 ADB 连接。"""
+        return self.wait_for_adb()
 
     def _device_state(self, output):
         for line in output.splitlines():
@@ -210,38 +225,34 @@ class Device:
         return "未列出"
 
     @measured("operations", "connection")
-    def wait_for_adb(self, timeout=30):
+    def wait_for_adb(self, timeout=ADB_RECOVERY_TIMEOUT):
         """进任务前等选定实例能执行 ADB 命令，期间保留其他实例的连接。"""
-        deadline = time.monotonic() + timeout
+        return self._wait_for_adb(time.monotonic() + timeout)
+
+    def _wait_for_adb(self, deadline):
         server_ready = False
         last_failure = None
+        report(self, Progress.ADB_WAIT)
         self.log("[device] 正在等待 MuMu ADB 就绪（实例 %d）" % self.index)
 
         def run(args):
-            remaining = deadline - time.monotonic()
-            if self._stop_requested() or remaining <= 0:
-                return False, ""
-            ok, output = self._adb_result(args, timeout=min(3, remaining))
+            ok, output = self._adb_before(args, deadline)
             return ok, output.decode("utf-8", "replace").strip()
 
-        while not self._stop_requested() and time.monotonic() < deadline:
+        while self._remaining(deadline):
             if not server_ready:
                 server_ready, reply = run(["start-server"])
-            if server_ready and not self._stop_requested():
-                remaining = deadline - time.monotonic()
+            if server_ready:
+                remaining = self._remaining(deadline)
                 if remaining <= 0:
                     break
-                self.serial = "127.0.0.1:%d" % self.port(timeout=min(3, remaining))
+                self.serial = "127.0.0.1:%d" % self.port(timeout=min(ADB_PROBE_TIMEOUT, remaining))
                 _, reply = run(["connect", self.serial])
                 _, devices = run(["devices"])
                 state = self._device_state(devices)
-                if state == "device" and not self._stop_requested():
-                    remaining = deadline - time.monotonic()
-                    if remaining > 0 and self._alive(timeout=min(3, remaining)):
-                        if self._stop_requested():
-                            return False
-                        self.log("[device] MuMu ADB 已就绪（%s）" % self.serial)
-                        return True
+                if state == "device" and self._alive(deadline=deadline):
+                    self.log("[device] MuMu ADB 已就绪（%s）" % self.serial)
+                    return True
                 failure = "%s，设备状态=%s，连接返回=%s" % (
                     self.serial, state, " ".join(reply.split())[:200] or "无返回",
                 )
@@ -254,65 +265,61 @@ class Device:
             if failure != last_failure:
                 self.log("[device] ADB 尚未就绪（%s）" % failure)
                 last_failure = failure
-            if self._stop_sleep(max(0, min(1, deadline - time.monotonic()))):
+            if self._stop_sleep(min(1, self._remaining(deadline))):
                 return False
         if not self._stop_requested():
             self.log("[device] 等待 MuMu ADB 就绪超时")
         return False
 
     @measured("operations", "connection")
-    def heal(self):
-        """最多三轮重建 ADB 连接；等待期间响应停止。"""
-        if self._stop_requested():
+    def heal(self, *, deadline=None):
+        """在共享时限内最多三次重连所选实例。"""
+        deadline = self._recovery_deadline(deadline)
+        if not self._remaining(deadline):
             return False
+        if not self.serial:
+            return self._wait_for_adb(deadline)
+        report(self, Progress.ADB_RECONNECT)
         self.log("[device] 正在重新连接模拟器 ...")
-        if self.serial:
-            self._adb(["disconnect", self.serial], timeout=3)
-            if self._stop_requested():
+        for attempt in range(3):
+            if attempt and self._stop_sleep(min(1, self._remaining(deadline))):
                 return False
-            self._adb(["connect", self.serial], timeout=3)
-            if self._stop_requested():
-                return False
-            if self._alive(timeout=3):
-                if self._stop_requested():
-                    return False
+            remaining = self._remaining(deadline)
+            if not remaining:
+                break
+            previous_port = int(self.serial.rsplit(":", 1)[1])
+            port = self.port(timeout=min(ADB_PROBE_TIMEOUT, remaining), fallback=previous_port)
+            self.serial = "127.0.0.1:%d" % port
+            self._adb_before(["disconnect", self.serial], deadline)
+            self._adb_before(["connect", self.serial], deadline)
+            if self._alive(deadline=deadline):
                 self.log("[device] 模拟器连接已恢复")
                 return True
-        for _ in range(3):
-            if self._stop_requested():
-                return False
-            self._adb(["disconnect"], timeout=20)
-            if self._stop_requested():
-                return False
-            self._adb(["kill-server"], timeout=20)
-            if self._stop_sleep(1):
-                return False
-            self._adb(["start-server"], timeout=30)
-            if self._stop_sleep(1):
-                return False
-            self._adb(["connect", self.serial], timeout=30)
-            if self._stop_sleep(3):
-                return False
-            if self._alive():
-                if not self._stop_requested():
-                    self.log("[device] 模拟器连接已恢复")
-                    return True
-                return False
+            if not self._remaining(deadline):
+                break
         if not self._stop_requested():
-            self.log("[device] 重连 3 轮未成功")
+            label = "重连超时" if not self._remaining(deadline) else "重连 3 轮未成功"
+            self.log("[device] " + label)
         return False
 
-    def _alive(self, timeout=25):
-        success, output = self._adb_result(["-s", self.serial, "shell", "echo ok"], timeout=timeout)
+    def _alive(self, *, deadline=None):
+        if not self.serial:
+            return False
+        if deadline is None:
+            deadline = time.monotonic() + ADB_PROBE_TIMEOUT
+        success, output = self._adb_before(["-s", self.serial, "shell", "echo ok"], deadline)
         return success and any(line.strip() == b"ok" for line in output.splitlines())
 
-    def _ensure(self):
+    def _recovery_deadline(self, deadline):
+        limit = time.monotonic() + ADB_RECOVERY_TIMEOUT
+        return limit if deadline is None else min(limit, deadline)
+
+    def _ensure(self, *, deadline=None):
         """确保连接可用, 不可用则自愈。"""
-        if self.serial and self._alive():
+        deadline = self._recovery_deadline(deadline)
+        if self._alive(deadline=deadline):
             return True
-        if not self.serial and self.connect():
-            return True
-        return self.heal()
+        return self.heal(deadline=deadline)
 
     # -------------------------------------------------- 基础操作
 
@@ -365,8 +372,8 @@ class Device:
             self.capture_generation = getattr(self, "capture_generation", 0) + 1
             capture.close()
 
-    def screenshot(self):
-        if self._stop_requested():
+    def screenshot(self, *, deadline=None):
+        if self._stop_requested() or (deadline is not None and not self._remaining(deadline)):
             return None
         if self.fast_capture_active:
             try:
@@ -378,70 +385,68 @@ class Device:
                 self.close()
                 self._fast_capture_retry_at = time.monotonic() + 30
                 self.log("[device] MuMu 原生截图中断，改用 ADB 截图: %s" % error)
-        return None if self._stop_requested() else self._screenshot_adb()
+        return self._screenshot_adb(deadline=deadline)
 
-    def _screenshot_adb(self):
+    def _screenshot_adb(self, *, deadline=None):
         """截图, 返回 PIL Image (RGB) 或 None。
         已连接时直接读取 raw；失败后才检查连接，按需重连或尝试 PNG。
-        同次截图最多一组重连；PNG 最多三次读取。"""
-        if self._stop_requested():
+        raw、重连与最多三次 PNG 共用时限。"""
+        limit = time.monotonic() + ADB_CAPTURE_TIMEOUT
+        deadline = limit if deadline is None else min(limit, deadline)
+        if not self._remaining(deadline):
             return None
         recovery_used = False
 
         def reconnect():
             nonlocal recovery_used
-            if self._stop_requested() or recovery_used:
+            if not self._remaining(deadline) or recovery_used:
                 return False
             recovery_used = True
-            return self.heal() and not self._stop_requested()
+            return self.heal(deadline=deadline) and bool(self._remaining(deadline))
+
+        def grab(*flags):
+            success, data = self._adb_before(["-s", self.serial, "exec-out", "screencap", *flags],
+                                             deadline, limit=ADB_CAPTURE_COMMAND_TIMEOUT)
+            return data if success else b""
 
         def read_raw():
-            success, data = self._adb_result(["-s", self.serial, "exec-out", "screencap"], timeout=90)
-            if self._stop_requested() or not success:
-                return None
-            return self._parse_raw_screencap(data)
+            return self._parse_raw_screencap(grab())
 
-        if not self.serial:
-            connected = self.connect()
-            if self._stop_requested() or (not connected and not reconnect()):
-                return None
+        if not self.serial and not reconnect():
+            return None
 
         img = read_raw()
         if img is not None:
             return img
-        if self._stop_requested():
+        if not self._remaining(deadline):
             return None
-        if not self._alive():
+        if not self._alive(deadline=deadline):
             if not reconnect():
                 return None
             # 重连成功后给直接取图一次机会，不再重复开启重连流程。
             img = read_raw()
             if img is not None:
                 return img
-            if self._stop_requested() or not self._alive():
+            if not self._alive(deadline=deadline):
                 return None
 
-        if self._stop_requested():
+        if not self._remaining(deadline):
             return None
         if not getattr(self, "_png_fallback_notified", False):
             self.log("[device] 直接截图未成功, 尝试 PNG 截图")
             self._png_fallback_notified = True
         for attempt in range(3):
-            if self._stop_requested():
+            if not self._remaining(deadline):
                 return None
-            success, data = self._adb_result(
-                ["-s", self.serial, "exec-out", "screencap", "-p"], timeout=90)
-            if self._stop_requested():
-                return None
-            img = self._parse_png_screencap(data) if success else None
+            img = self._parse_png_screencap(grab("-p"))
             if img is not None:
                 return img
-            if self._stop_requested():
+            if not self._remaining(deadline):
                 return None
             # 已无剩余读取机会时不再做没有后续用途的重连。
             if attempt == 2:
                 break
-            if not self._alive() and not reconnect():
+            if not self._alive(deadline=deadline) and not reconnect():
                 return None
         self.log("[device] PNG 截图未成功, 本次截图结束")
         return None
@@ -509,25 +514,55 @@ class Device:
         return success
 
     def shell(self, cmd, timeout=40):
-        if not self._ensure():
+        deadline = time.monotonic() + timeout
+        if not self._ensure(deadline=deadline):
             return ""
-        return self._adb(["-s", self.serial, "shell", cmd], timeout=timeout)
+        ok, output = self._adb_before(["-s", self.serial, "shell", cmd], deadline, limit=timeout)
+        return output.decode("utf-8", "replace") if ok else ""
 
     # -------------------------------------------------- 应用控制
 
-    def launch_game(self, pkg=GAME_PKG, wait_load=True):
-        self.shell("monkey -p %s -c android.intent.category.LAUNCHER 1" % pkg)
-        if wait_load:
-            self.wait_foreground(pkg, timeout=120)
+    def launch_game(self, pkg=GAME_PKG, wait_load=True, *, timeout=120):
+        """先确认前台状态，启动命令与随后等前台共用时限。"""
+        deadline = time.monotonic() + timeout
+        sent = False
+        foreground = None
+        while self._remaining(deadline):
+            foreground = self.foreground_package(deadline=deadline)
+            if foreground == pkg and self._remaining(deadline):
+                return True
+            if foreground is None:
+                break  # ADB 核对和所选实例的恢复均已失败。
+            if foreground and not sent and self._remaining(deadline):
+                self.log("[boot] 游戏未在前台，正在启动第七史诗")
+                sent = True
+                command = "monkey -p %s -c android.intent.category.LAUNCHER 1" % pkg
+                ok, _ = self._adb_before(["-s", self.serial, "shell", command], deadline,
+                                         limit=GAME_START_COMMAND_TIMEOUT)
+                if not wait_load:
+                    return ok
+                # 无法确认命令结果时也先看前台，避免重复发送已执行的启动命令。
+                continue
+            if self._stop_sleep(min(self._remaining(deadline), random.uniform(2, 4))):
+                return False
+        if self._stop_requested():
+            return False
+        if foreground is None:
+            raise MuMuError("启动第七史诗时未能确认 MuMu ADB 连接，请检查所选实例。", "连接失败")
+        if not foreground and not sent:
+            raise MuMuError("MuMu ADB 已连接，但未能确认前台应用。请检查模拟器画面。", "无法确认游戏前台")
+        raise MuMuError("等待第七史诗进入前台超时，请检查模拟器中的游戏状态。", "游戏启动超时")
 
-    def foreground_package(self):
-        """返回前台应用包名 (解析 mCurrentFocus), 失败返回 ''。"""
-        out = self.shell("dumpsys window 2>/dev/null | grep mCurrentFocus")
-        # 形如: mCurrentFocus: Window{8a3f012 u0 com.zlongame.cn.epicseven/org...}
-        for tok in out.replace("\r", " ").replace("\n", " ").split():
-            if "/" in tok and "." in tok.split("/")[0]:
-                return tok.split("/")[0]
-        return ""
+    def foreground_package(self, *, deadline=None):
+        """返回包名；空串表示状态不明，None 表示 ADB 未就绪。"""
+        if deadline is None:
+            deadline = time.monotonic() + ADB_RECOVERY_TIMEOUT
+        if not self._ensure(deadline=deadline):
+            return None
+        command = "dumpsys window 2>/dev/null | grep mCurrentFocus"
+        ok, output = self._adb_before(["-s", self.serial, "shell", command], deadline)
+        match = _FOCUS_PACKAGE.search(output) if ok else None
+        return match[1].decode("ascii") if match else ""
 
     def _stop_requested(self):
         ev = getattr(self, "stop_event", None)
@@ -543,13 +578,11 @@ class Device:
 
     def wait_foreground(self, pkg, timeout=120):
         deadline = time.monotonic() + timeout
-        while not self._stop_requested() and time.monotonic() < deadline:
-            foreground = self.foreground_package()
-            if self._stop_requested():
-                return False
+        while self._remaining(deadline):
+            foreground = self.foreground_package(deadline=deadline)
             if foreground == pkg:
-                return True
-            remaining = deadline - time.monotonic()
+                return bool(self._remaining(deadline))
+            remaining = self._remaining(deadline)
             if remaining <= 0 or self._stop_sleep(min(remaining, random.uniform(2, 4))):
                 break
         return False

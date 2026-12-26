@@ -43,7 +43,7 @@ Toolbox.Main {
         { key: "gear-file", label: "选择装备文件" },
         { key: "settings", label: "设置与安装包展开" },
         { key: "history", label: "刷取历史与走势" },
-        { key: "console", label: "控制台" }
+        { key: "console", label: "运行日志" }
     ]
 
     Toolbox.Theme {
