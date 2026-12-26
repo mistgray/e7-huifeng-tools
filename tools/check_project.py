@@ -166,6 +166,14 @@ ApplicationWindow {
             option.setProperty("checked", True)
             click("saveGearScoreFields")
             assert len(scorer.history.state["points"]) == 3
+            click("reviewGearScores")
+            click("restoreGearScores")
+            assert len(scorer.history.state["points"]) == 3
+            click("saveGearScoreFields")
+            restored = scorer.history.state["records"][0]
+            assert restored["gearTime"] == saved["gearTime"]
+            assert restored["scores"]["candidates"] == {"total": 1720}
+            assert not restored["scores"]["edited"] and len(scorer.history.state["points"]) == 2
             page.select("")
             QTest.qWait(50)
             marker = visible_control(window.contentItem(), "scoreTrendMarker0")
@@ -187,6 +195,9 @@ ApplicationWindow {
             QMetaObject.invokeMethod(dialog, "close")
             click("openScoreImport")
             wait_until(lambda: scorer.importer.state["phase"] == "preview", "Import preview did not finish")
+            click("toggleAllScoreImports")
+            assert not visible_control(window.contentItem(), "confirmLocalScoreImport").isEnabled()
+            click("toggleAllScoreImports")
             click("confirmLocalScoreImport")
             assert scorer.importer.state["phase"] == "preview"
             assert visible_control(window.contentItem(), "scoreImportError").property("text")
@@ -204,6 +215,29 @@ ApplicationWindow {
             controller.setHistoryIncludeSimulations(True)
             wait_until(lambda: window.property("opening") == 1, "Startup did not finish")
             assert visible_control(window.contentItem(), "latestRunCard")
+            theme_button = visible_control(window.contentItem(), "themeToggleButton")
+            QTest.mouseMove(window, theme_button.mapToScene(theme_button.boundingRect().center()).toPoint())
+            label = wait_until(lambda: visible_control(window.contentItem(), "appHintText"), "Theme hint missing")
+            old_color = label.property("color")
+            click("themeToggleButton")
+            wait_until(lambda: label.property("color") != old_color, "Hint did not follow toolbox theme")
+            click("themeToggleButton")
+            QTest.mouseMove(window, QPointF(120, 120).toPoint())
+            # Check actual geometry, including scale, on consecutive and reversed trips.
+            loader = window.findChild(QObject, "pageLoader")
+            order = ["home", "shop", "gear", "history", "console", "settings"]
+            for chapter in ("gear", "shop"):
+                controller.setOnboardingStep(chapter, "done")
+            for destination in ("shop", "gear", "history", "console", "settings", "home",
+                                "gear", "home", "shop", "history", "shop", "history", "home"):
+                origin = window.property("page")
+                sign = 1 if order.index(destination) > order.index(origin) else -1
+                window.showPage(destination, False, origin == "home")
+                for x in (0, loader.width() / 2, loader.width()):
+                    dx = loader.mapToItem(loader.parentItem(), QPointF(x, 0)).x() - loader.x() - x
+                    assert sign * dx > 0, (origin, destination, x, dx)
+                QTest.qWait(45)
+            QTest.qWait(350)
             for chapter, lessons in (("shop", ["practiceDirectory", "practiceInstance"]),
                                      ("gear", ["practiceIntro", "practiceProgram",
                                                "practiceEnvironment", "practiceInstall"])):
@@ -215,6 +249,11 @@ ApplicationWindow {
                     assert window.property("page") == "settings"
                     assert not visible_control(window.contentItem(), "onboardingOverlay")
                     coach = wait_until(lambda: visible_control(window.contentItem(), "setupCoach"), "No setup coach")
+                    loader = window.findChild(QObject, "pageLoader")
+                    assert coach.property("awaitingStart")
+                    query.assert_not_called()
+                    check.assert_not_called()
+                    click("guideStartConfiguration")
                     query.return_value.start.assert_called_once()
                     assert check.call_count == int(chapter == "gear")
                     assert coach.property("automaticAction") == "wait"
@@ -240,6 +279,8 @@ ApplicationWindow {
                                                     "needsDownload": True, "detail": "missing", "status": "missing"}]}
                             controller._fribbels_environment_ready()
                             assert coach.property("automaticAction") == "program"
+                            if loader.property("entry") < 1:
+                                assert not coach.property("scrolling")
                             with patch.object(controller.fribbelsInstallers, "download_many") as download:
                                 click("guideInstallFribbels")
                                 click("cancelInstallPlan")
@@ -280,9 +321,86 @@ ApplicationWindow {
                 assert visible_control(window.contentItem(), "deviceExample")
                 click("guideSetupSecondary")
                 click("guideSetupSecondary")
-                assert controller.onboardingProgress[chapter] == ("game" if chapter == "shop" else "auto")
+                assert controller.onboardingProgress[chapter] == "game"
+                skip = wait_until(lambda: visible_control(window.contentItem(), "guideSkipGame"), "Game setup missing")
+                if chapter == "gear":
+                    assert skip.isEnabled() and skip.property("appearance") == "primary"
+                    assert visible_control(window.contentItem(), "onboardingDialog").property("gameSeen")
+                    click("guideSkipGame")
+                    assert controller.onboardingProgress[chapter] == "auto"
+                    click("guidePrevious")
+                    assert controller.onboardingProgress[chapter] == "gameCafe"
+                    click("guidePrimary")
+                    assert controller.onboardingProgress[chapter] == "auto"
+                else:
+                    assert not skip.isEnabled()
+                    QTest.qWait(500)
+                    click("guidePrimary")
+                    for step in ("gameMenu", "gameDisplay", "gameLobbyMode", "gameLobbySettings", "gameCafe"):
+                        assert controller.onboardingProgress[chapter] == step
+                        click("guidePrimary")
+                    assert controller.onboardingProgress[chapter] == "controls"
+                    assert controller.onboardingProgress["gameTutorial"] == "done"
                 controller.setOnboardingStep(chapter, "done")
                 window.showPage("home", False, False)
+            window.showPage("settings", False, False)
+            click("restartOnboarding")
+            menu = window.findChild(QObject, "guideMenu")
+            assert menu.property("expanded")
+            click("restartOnboarding")
+            assert not menu.property("expanded")
+            QTest.qWait(160)
+            click("restartOnboarding")
+            QTest.keyClick(window, Qt.Key_Escape)
+            wait_until(lambda: not menu.property("expanded"), "Escape did not close the guide menu")
+            QTest.qWait(160)
+            click("restartOnboarding")
+            QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, QPointF(340, 150).toPoint())
+            wait_until(lambda: not menu.property("expanded"), "Outside click did not close the guide menu")
+            QTest.qWait(160)
+            click("restartOnboarding")
+            click("replayScoreHistory")
+            assert window.property("historySection") == "scores"
+            assert visible_control(window.contentItem(), "scoreHistoryExample")
+            for step in ("overview", "import", "done"):
+                click("guidePrimary")
+                assert controller.onboardingProgress.get("scoreHistory") == step, (step, controller.onboardingProgress)
+            controller.replayChapter("history")
+            window.showHistorySection("bookmarks", False)
+            for step in ("summary", "done"):
+                click("guidePrimary")
+                assert controller.onboardingProgress.get("history") == step
+            window.showPage("gear", False, False)
+            controller._pending_gear_export = object()
+            controller._phase, controller._run_mode = "finished", "equipment"
+            controller._gear_state.update(outcome="pending", detail="等候扫描结果", status="装备导出待继续")
+            controller.runChanged.emit()
+            click("dismissGearExportButton")
+            assert controller.gearScan["canResume"]
+            click("confirmLeaveGearExport")
+            assert not controller.gearScan["canResume"] and controller.phase == "idle"
+            assert not visible_control(window.contentItem(), "resumeGearExportButton")
+            controller._phase = "finished"
+            controller._gear_state.update(outcome="failed", detail="扫描失败", status="未能获取装备")
+            controller.runChanged.emit()
+            assert visible_control(window.contentItem(), "gearScanDetail")
+            click("dismissGearFailureButton")
+            assert controller.phase == "idle" and not controller.gearScan["detail"]
+            assert not visible_control(window.contentItem(), "gearScanDetail")
+            if window.property("gearScorer").available:
+                gear = Path(location) / "sample.txt"
+                gear.write_text('{"items":[{"gear":"Weapon","main":{},"substats":[]}]}', encoding="utf-8")
+                window.property("equipment").chooseFile(QUrl.fromLocalFile(str(gear)))
+                QTest.qWait(100)
+                click("toggleGearFileOptions")
+                viewport = visible_control(window.contentItem(), "contentScroller")
+                copy = visible_control(window.contentItem(), "copyGearPathButton")
+                QTest.qWait(450)
+                wait_until(lambda: copy.mapToItem(viewport, QPointF(0, copy.height())).y() <= viewport.height(),
+                           "Expanded Gear actions were not scrolled into view")
+                click("toggleGearFileOptions")
+            controller.cleanupSucceeded.emit("已删除所选记录")
+            wait_until(lambda: visible_control(window.contentItem(), "cleanupNotice"), "No deletion feedback")
             window.showPage("settings", False, False)
             window.findChild(QObject, "fixedSettingsHeading").resetRequested.emit()
             click("confirmSetupReset")
@@ -291,7 +409,15 @@ ApplicationWindow {
                 controller.setOnboardingStep(chapter, "done")
             click("homeShopButton")
             QTest.qWait(400)
-            click("refreshOption50")
+            option = visible_control(window.contentItem(), "refreshOption50")
+            pos = option.mapToScene(option.boundingRect().center()).toPoint()
+            end = pos + QPointF(3, 1).toPoint()
+            for button, expected in [(Qt.RightButton, 100), (Qt.LeftButton, 50)]:
+                QTest.mousePress(window, button, Qt.NoModifier, pos)
+                QTest.mouseMove(window, end, 40)
+                assert option.property("down") == (button == Qt.LeftButton)
+                QTest.mouseRelease(window, button, Qt.NoModifier, end)
+                assert window.property("plannedRefreshes") == expected
             assert window.property("plannedRefreshes") == 50
             assert not visible_control(window.contentItem(), "openBookmarkConfirmation").isEnabled()
             click("startRunButton")

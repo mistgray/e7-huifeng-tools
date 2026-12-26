@@ -28,16 +28,18 @@ from .history import END_STATUS, PAGE_SIZE, RECENT_CHOICES, TOTAL_FIELDS, DemoHi
 from .storage import CLEANUP_TYPES, IMPORTANT_CLEANUP_TYPES, LocalStorage
 
 THEMES = ("dark", "light")
+GAME_GUIDE = ("game", "gameMenu", "gameDisplay", "gameLobbyMode", "gameLobbySettings", "gameCafe")
 ONBOARDING_STEPS = {
+    "gameTutorial": ("done",),
     "home": ("shopLocation", "gearLocation", "start", "done"),
     "shop": (
         "why", "setup", "practiceAuto", "practice", "practiceDirectory", "practiceInstance", "practiceConfirm",
-        "game", "gameDisplay", "gameClickEffects",
-        "gameLobbyMode", "gameLobbySettings", "gameCafe", "controls", "done",
+        *GAME_GUIDE, "controls", "done",
     ),
     "gear": ("why", "setup", "practiceAuto", "practice", "practiceIntro", "practiceProgram",
-             "practiceEnvironment", "practiceInstall", "practiceConfirm", "auto", "file", "done"),
-    "history": ("done",),
+             "practiceEnvironment", "practiceInstall", "practiceConfirm", *GAME_GUIDE, "auto", "file", "done"),
+    "history": ("summary", "done"),
+    "scoreHistory": ("overview", "import", "done"),
 }
 REFRESH_OPTIONS = (30, 50, 100)
 DEMO_STEPS = 24
@@ -70,6 +72,7 @@ class DemoController(QObject):
     runChanged = Signal()
     historyChanged = Signal()
     storageChanged = Signal()
+    cleanupSucceeded = Signal(str)
     equipmentFilesChanged = Signal()
     scoreFilesChanged = Signal()
     onboardingChanged = Signal()
@@ -101,6 +104,8 @@ class DemoController(QObject):
         self._gear_scan_wait_complete = self._config.get("gear_scan_notice_seen") is True
         self._gear_scoring_allowed = self._config.get("gear_scoring_allowed") is True
         saved_guides = self._config.get("onboarding_v1")
+        if isinstance(saved_guides, dict) and saved_guides.get("shop") == "gameClickEffects":
+            saved_guides["shop"] = "gameLobbyMode"
         self._onboarding_progress = {
             page: saved_guides[page] for page, steps in ONBOARDING_STEPS.items()
             if isinstance(saved_guides, dict) and saved_guides.get(page) in steps
@@ -577,6 +582,8 @@ class DemoController(QObject):
             result += "。"
         self._storage_message = result
         self.storageChanged.emit()
+        if not failures:
+            self.cleanupSucceeded.emit("已删除所选记录" if plan.run_ids or plan.score_ids else "已清理所选本地数据")
         return result if failures else ""
 
     @Slot(str, bool, result=str)
@@ -819,7 +826,8 @@ class DemoController(QObject):
 
     @Property("QVariantMap", notify=runChanged)
     def gearScan(self):
-        return {**self._gear_state, "canResume": not self.busy and self._pending_gear_export is not None}
+        return {**self._gear_state, "resumeWithScore": self._score_after_export,
+                "canResume": not self.busy and self._pending_gear_export is not None}
 
     def log_task_window(self, message):
         source = "装备小窗" if self._run_mode == "equipment" else "刷取小窗"
@@ -883,7 +891,34 @@ class DemoController(QObject):
         config = {"mumu_index": self._device_index, "mumu_dir": self._device_path}
         self._pending_gear_export = None
         self._score_after_export = score_after_export
-        return self._run_gear_worker(GearScanWorker(config, self._fribbels, self._real_root.parent, self))
+        return self._run_gear_worker(GearScanWorker(
+            config, self._fribbels, self._real_root.parent, self, score_after_export=score_after_export,
+        ))
+
+    @Slot(result=bool)
+    def dismissGearExport(self):
+        if self.busy or self._pending_gear_export is None:
+            return False
+        self._pending_gear_export = None
+        self._score_after_export = False
+        self._console.append("装备获取", "已退出本次导出，保留 Fribbels 窗口和已有文件。")
+        self._clear_gear_notice()
+        return True
+
+    @Slot(result=bool)
+    def dismissGearFailure(self):
+        if (self.busy or self._pending_gear_export is not None
+                or self._gear_state.get("outcome") != "failed" or self._gear_state.get("path")):
+            return False
+        self._clear_gear_notice()
+        return True
+
+    def _clear_gear_notice(self):
+        self._gear_state = {"status": "", "detail": "", "step": 0, "steps": len(STEPS),
+                            "outcome": "", "logPath": ""}
+        if self._run_mode == "equipment":
+            self._phase = "idle"
+        self.runChanged.emit()
 
     @Slot(result=bool)
     def resumeGearExport(self):
@@ -891,6 +926,7 @@ class DemoController(QObject):
             return False
         return self._run_gear_worker(GearScanWorker(
             {}, "", self._real_root.parent, self, pending_export=self._pending_gear_export,
+            score_after_export=self._score_after_export,
         ), resume=True)
 
     def _run_gear_worker(self, worker, *, resume=False):

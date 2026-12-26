@@ -51,7 +51,7 @@ class GearScanWorker(QThread):
     updated = Signal(dict)
     logLine = Signal(str, str)
 
-    def __init__(self, config, executable, data_root, parent=None, *, pending_export=None):
+    def __init__(self, config, executable, data_root, parent=None, *, pending_export=None, score_after_export=False):
         super().__init__(parent)
         self.config = config
         self.executable = executable
@@ -59,14 +59,16 @@ class GearScanWorker(QThread):
         self.stop_event = Event()
         self.result = {}
         self.pending_export = pending_export
+        self.score_after_export = score_after_export
 
     def run(self):
         lock = None
         log_path = None
+        current_stage = GearScanStage.PREPARING
 
         def on_progress(event, detail=""):
             if event == Progress.SCAN_CLEANUP:
-                self.updated.emit({"detail": detail})
+                self.updated.emit({"detail": detail, "cleaningUp": True})
             elif event == Progress.PATCH:
                 self.updated.emit({"status": detail})
             elif event == Progress.PATCH_DONE:
@@ -101,8 +103,11 @@ class GearScanWorker(QThread):
             else:
                 directory = self.pending_export.directory
             log_path = directory / "scan.log"
+            log("任务模式 · " + ("获取并评分" if self.score_after_export else "仅导出装备"))
 
             def stage_changed(stage):
+                nonlocal current_stage
+                current_stage = stage
                 self.updated.emit({"step": int(stage), "status": STEPS[stage]})
 
             def fribbels_ready(scanner):
@@ -150,6 +155,7 @@ class GearScanWorker(QThread):
             if self.result:
                 if log_path is not None:
                     self.result["logPath"] = str(log_path)
-                log(self.result["status"] + " · " + self.result["detail"])
+                log(f"第 {int(current_stage)} 步 · {STEPS[current_stage]} · "
+                    + self.result["status"] + " · " + self.result["detail"])
             if lock is not None:
                 lock.unlock()

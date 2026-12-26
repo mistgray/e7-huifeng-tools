@@ -270,11 +270,14 @@ Rectangle {
                             choices.open()
                         }
                     }
-                    ToolTip.visible: markerHover.hovered && !choices.visible
-                    ToolTip.delay: 250
-                    ToolTip.text: modelData.rows.length > 1 ? modelData.value + " 分 · 点击查看 " + modelData.rows.length + " 条记录"
-                        : modelData.rows[0].label + " · " + modelData.value + " 分"
-                        + (modelData.monthOnly ? " · 仅知月份" : "")
+                    AppHint {
+                        theme: chart.theme
+                        active: markerHover.hovered && !choices.visible
+                        hoverDelay: 250
+                        text: parent.modelData.rows.length > 1 ? parent.modelData.value + " 分 · 点击查看 " + parent.modelData.rows.length + " 条记录"
+                        : parent.modelData.rows[0].label + " · " + parent.modelData.value + " 分"
+                        + (parent.modelData.monthOnly ? " · 仅知月份" : "")
+                    }
                 }
             }
             readonly property var labels: scoreLabels()

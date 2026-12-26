@@ -84,12 +84,19 @@ ApplicationWindow {
         toolbox: window.toolbox
         page: window.page === "history" && window.historySection === "scores" ? "scoreHistory" : window.page
         onNavigateRequested: destination => {
-            if (destination === "history") window.historySection = "bookmarks"
+            if (destination === "history" || destination === "scoreHistory") {
+                window.showHistorySection(destination === "scoreHistory" ? "scores" : "bookmarks", false)
+                return
+            }
             window.showPage(destination, false)
         }
     }
 
-    readonly property int navIndex: Math.max(0, ["home","shop","gear","history","console","settings"].indexOf(page === "result" ? "history" : page))
+    function navIndexFor(name) {
+        return Math.max(0, ["home", "shop", "gear", "history", "console", "settings"].indexOf(name === "result" ? "history" : name))
+    }
+    readonly property int navIndex: navIndexFor(page)
+    property int pageDirection: 1
     property real opening: 1
     ParallelAnimation {
         id: startupReveal
@@ -148,6 +155,40 @@ ApplicationWindow {
         completionPending = false
         completionFallback.stop()
         taskCompleted.open()
+    }
+
+    Rectangle {
+        id: successNotice
+        objectName: "cleanupNotice"
+        z: 30
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: taskBar.height + 22
+        width: noticeText.implicitWidth + 36
+        height: 42
+        radius: 14
+        color: colors.surface
+        border.color: colors.success
+        visible: opacity > 0
+        opacity: noticeTime.running ? 1 : 0
+        Behavior on opacity { NumberAnimation { duration: colors.animations ? 145 : 0 } }
+        UiText {
+            id: noticeText
+            anchors.centerIn: parent
+            theme: colors
+            color: colors.success
+            Accessible.role: Accessible.AlertMessage
+            Accessible.name: text
+        }
+        Timer { id: noticeTime; interval: 2300 }
+        Connections {
+            target: window.toolbox
+            ignoreUnknownSignals: true
+            function onCleanupSucceeded(message) {
+                noticeText.text = message
+                noticeTime.restart()
+            }
+        }
     }
 
     function prepareTaskNotice(mode, title, detail, attention) {
@@ -236,6 +277,8 @@ ApplicationWindow {
             if (destination === "history" && historySection === "bookmarks")
                 toolbox.prepareHistory()
             window.arrivingFromCard = fromHomeCard
+            // Loader.onLoaded can run before navIndex has updated for the new page.
+            window.pageDirection = navIndexFor(destination) >= navIndexFor(window.page) ? 1 : -1
             window.page = destination
             scroller.contentY = 0
         }
@@ -631,9 +674,12 @@ ApplicationWindow {
                     implicitHeight: 38
                     glyph: colors.dark ? "moon" : "sun"
                     Accessible.name: colors.dark ? "切换到浅色主题" : "切换到深色主题"
-                    ToolTip.visible: hovered
-                    ToolTip.delay: 650
-                    ToolTip.text: "切换主题"
+                    AppHint {
+                        theme: colors
+                        active: parent.hovered || parent.visualFocus
+                        hoverDelay: 650
+                        text: "切换主题"
+                    }
                     onClicked: window.toolbox.setTheme(colors.dark ? "light" : "dark")
                 }
                 WindowButtons {
@@ -886,8 +932,9 @@ ApplicationWindow {
         id: setupCoach
         theme: colors
         guide: onboarding
-        visible: onboarding.configuring
-        opacity: pageLoader.opacity
+        visible: onboarding.configuring && !pageReveal.running
+        opacity: visible ? 1 : 0
+        Behavior on opacity { NumberAnimation { duration: colors.animations ? 155 : 0 } }
         transform: Translate { x: pageShift.x; y: pageShift.y }
         scrolling: settingsScroll.running && Math.abs(settingsScroll.to - scroller.contentY) > 2
         readonly property bool compact: window.width < 950 || window.height < 540
@@ -913,8 +960,8 @@ ApplicationWindow {
         }
         anchors.fill: parent
         anchors.leftMargin: settingsSidebar.visible ? settingsSidebar.width + 13 : 0
-        anchors.bottomMargin: setupCoach.visible && setupCoach.compact ? setupCoach.height + 16 : guideOverlay.dockHeight
-        anchors.rightMargin: setupCoach.visible && !setupCoach.compact ? setupCoach.width + 18 : 0
+        anchors.bottomMargin: onboarding.configuring && setupCoach.compact ? setupCoach.height + 16 : guideOverlay.dockHeight
+        anchors.rightMargin: onboarding.configuring && !setupCoach.compact ? setupCoach.width + 18 : 0
         anchors.topMargin: (settingsTitle.visible ? settingsTitle.y + settingsTitle.height + 17 : 0)
 
         clip: true
@@ -952,13 +999,12 @@ ApplicationWindow {
             readonly property Theme pageTheme: window.page === "gear" ? gearColors
                 : window.page === "history" ? historyColors : colors
             readonly property Theme revealTheme: colors
-            property int previousIndex: 0
             property real entry: 1
             x: window.gutter
             y: settingsTitle.visible ? 0 : 25
             width: Math.max(0, scroller.width - 2 * window.gutter)
             height: item ? item.implicitHeight : 0
-            transformOrigin: Item.TopLeft
+            transformOrigin: Item.Top
             transform: Translate { id: pageShift }
             ParallelAnimation {
                 id: pageReveal
@@ -983,7 +1029,7 @@ ApplicationWindow {
                 }
                 NumberAnimation {
                     target: pageLoader; property: "scale"; to: 1
-                    duration: pageLoader.revealTheme.expressive ? 330 : 0; easing.type: Easing.OutCubic
+                    duration: pageLoader.revealTheme.expressive ? 310 : 0; easing.type: Easing.OutCubic
                 }
             }
             onLoaded: {
@@ -993,11 +1039,9 @@ ApplicationWindow {
                 const animate = !historyMove && loadedFirstPage && pageTheme.animations
                 const fromCard = window.arrivingFromCard && revealTheme.expressive
                 entry = animate && revealTheme.expressive ? 0 : 1
-                const direction = window.navIndex >= previousIndex ? 1 : -1
-                previousIndex = window.navIndex
                 opacity = !animate ? 1 : revealTheme.expressive ? 0.35 : revealTheme.refined ? 0.88 : 0.71
                 pageShift.y = !animate ? 0 : fromCard ? 18 : revealTheme.expressive ? 6 : revealTheme.refined ? 6 : 10
-                pageShift.x = animate && revealTheme.expressive ? direction * (fromCard ? -22 : 32) : 0
+                pageShift.x = animate && revealTheme.expressive ? window.pageDirection * 32 : 0
                 scale = animate && revealTheme.expressive ? (fromCard ? .958 : .982) : 1
                 if (animate)
                     pageReveal.start()
@@ -1159,9 +1203,12 @@ ApplicationWindow {
                 focusPolicy: Qt.StrongFocus
                 hoverEnabled: true
                 Accessible.name: "关闭任务进度条"
-                ToolTip.visible: hovered
-                ToolTip.delay: 600
-                ToolTip.text: "关闭进度条"
+                AppHint {
+                    theme: colors
+                    active: parent.hovered || parent.visualFocus
+                    hoverDelay: 600
+                    text: "关闭进度条"
+                }
                 background: Item {}
                 contentItem: Item {
                     Icon {
@@ -1235,6 +1282,7 @@ ApplicationWindow {
     Component {
         id: gearPage
         GearPage {
+            entering: pageReveal.running
             theme: gearColors
             equipment: window.equipment
             toolbox: window.toolbox
@@ -1248,6 +1296,20 @@ ApplicationWindow {
                     })
             }
             onScoreResultRequested: position => window.scrollTo(position)
+            onRevealOptions: item => {
+                if (!item.visible || window.page !== "gear") return
+                const bottom = item.mapToItem(scroller.contentItem, 0, item.height).y + 18
+                const target = Math.min(scroller.contentHeight, bottom) - scroller.height
+                if (target <= scroller.contentY) return
+                scroller.cancelFlick()
+                settingsScroll.stop()
+                if (!colors.animations) window.scrollTo(target)
+                else {
+                    settingsScroll.duration = 210
+                    settingsScroll.to = target
+                    settingsScroll.start()
+                }
+            }
             onHistoryRequested: window.showHistorySection("scores")
         }
     }
@@ -1290,6 +1352,7 @@ ApplicationWindow {
     Component {
         id: scoreHistoryPage
         GearScoreHistoryPage {
+            showGuideExample: onboarding.cue?.chapter === "scoreHistory"
             theme: historyColors
             history: window.gearScorer?.history || null
             toolbox: window.toolbox

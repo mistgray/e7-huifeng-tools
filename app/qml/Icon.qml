@@ -10,6 +10,7 @@ Item {
     Accessible.ignored: true
 
     readonly property var paths: ({
+        overview: "M4 4 H10 V10 H4 Z M14 4 H20 V10 H14 Z M4 14 H10 V20 H4 Z M14 14 H20 V20 H14 Z",
         home: "M3 11 L12 4 L21 11 M5.5 10 V20 H10 V14 H14 V20 H18.5 V10",
         shop: "M4 10 L6 5 H18 L20 10 M4 10 V12 C4 15 8 15 8 12 C8 15 12 15 12 12 C12 15 16 15 16 12 C16 15 20 15 20 12 V10 H4 M6 14 V20 H18 V14 M10 20 V16 H14 V20",
         diamond: "M3 9 L7 5 H17 L21 9 L12 20 Z M3 9 H21 M9 9 L12 20 L15 9 M9 9 L12 5 L15 9",

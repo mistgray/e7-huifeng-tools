@@ -127,7 +127,7 @@ ConfirmationDialog {
             spacing: 6
             UiText {
                 theme: dialog.theme
-                text: dialog.plan.length ? "仅整理尚未归类且已填写前缀的评分记录。" : "没有尚未归类且已填写前缀的评分记录。"
+                text: dialog.plan.length ? "仅整理尚未归类且已填写前缀的评分记录。" : "暂无可整理的记录。前缀是给评分图起的分组名，例如「主号」或「朋友 A」。导入图片时可填写，也可在本地记录的「… → 编辑」里补填。已放入文件夹的记录不会移动。"
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
             }

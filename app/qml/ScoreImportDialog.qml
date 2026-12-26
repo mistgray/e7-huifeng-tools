@@ -21,6 +21,13 @@ Item {
         return false
     }
     property int revision: 0
+    readonly property int chosenCount: {
+        const currentRevision = revision
+        let count = 0
+        for (let i = 0; i < drafts.count; ++i)
+            if (drafts.get(i).chosen) count++
+        return count
+    }
     property string error: ""
     property int issueIndex: -1
     property string issueField: ""
@@ -377,14 +384,40 @@ Item {
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
             },
-            ActionButton {
-                objectName: "scoreImportFillFileDates"
-                theme: panel.theme
-                appearance: "link"
-                visible: panel.phase === "preview" && panel.hasImages
-                    && (panel.countDateCandidates("modifiedAt") > 0 || panel.countDateCandidates("createdAt") > 0)
-                text: "用文件日期补填"
-                onClicked: dateConfirm.open()
+            RowLayout {
+                visible: panel.phase === "preview"
+                Layout.fillWidth: true
+                ActionButton {
+                    objectName: "toggleAllScoreImports"
+                    theme: panel.theme
+                    appearance: "link"
+                    text: panel.chosenCount === drafts.count ? "取消全选" : "全选"
+                    onClicked: {
+                        const choose = panel.chosenCount !== drafts.count
+                        for (let i = 0; i < drafts.count; ++i)
+                            drafts.setProperty(i, "chosen", choose)
+                        panel.issueIndex = -1
+                        panel.issueField = ""
+                        panel.error = ""
+                        panel.revision++
+                        panel.updateOrderPlan()
+                    }
+                }
+                UiText {
+                    theme: panel.theme
+                    color: theme.muted
+                    text: "已选 " + panel.chosenCount + " / " + drafts.count
+                }
+                Item { Layout.fillWidth: true }
+                ActionButton {
+                    objectName: "scoreImportFillFileDates"
+                    theme: panel.theme
+                    appearance: "link"
+                    visible: panel.hasImages
+                        && (panel.countDateCandidates("modifiedAt") > 0 || panel.countDateCandidates("createdAt") > 0)
+                    text: "用文件日期补填"
+                    onClicked: dateConfirm.open()
+                }
             },
             ListView {
                 id: previewList
@@ -466,8 +499,11 @@ Item {
                                 font.weight: Font.DemiBold
                                 elide: Text.ElideRight
                                 Layout.fillWidth: true
-                                ToolTip.visible: fileHover.hovered && truncated
-                                ToolTip.text: text
+                                AppHint {
+                                    theme: panel.theme
+                                    active: fileHover.hovered && parent.truncated
+                                    text: parent.text
+                                }
                                 HoverHandler { id: fileHover }
                             }
                             UiText {
@@ -660,7 +696,7 @@ Item {
                 text: panel.hasGear ? "仅导入" : "导入所选"
                 appearance: panel.hasGear && panel.scorer?.available ? "secondary" : "primary"
                 visible: panel.phase === "preview"
-                enabled: !panel.scorer?.busy
+                enabled: panel.chosenCount > 0 && !panel.scorer?.busy
                 Layout.bottomMargin: 12
                 Layout.rightMargin: panel.hasGear && panel.scorer?.available ? 0 : 14
                 onClicked: panel.commit(false)

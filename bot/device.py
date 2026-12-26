@@ -522,6 +522,23 @@ class Device:
 
     # -------------------------------------------------- 应用控制
 
+    def check_game_installation(self):
+        """A failed ADB query is not proof of absence."""
+        for _ in range(2):
+            if self._stop_requested():
+                return
+            output = self.shell("pm list packages %s && echo E7_QUERY_DONE" % GAME_PKG, timeout=4)
+            lines = [line.strip() for line in output.splitlines() if line.strip()]
+            if "package:" + GAME_PKG in lines:
+                return
+            if lines and lines[-1] == "E7_QUERY_DONE" and all(
+                    line.startswith("package:") for line in lines[:-1]):
+                raise MuMuError(
+                    f"MuMu 实例 {self.index} 未安装国服《第七史诗》。请在「设置 → MuMu 模拟器」更换实例，或先安装游戏。",
+                    "未安装游戏")
+        if not self._stop_requested():
+            raise MuMuError("无法通过 ADB 确认游戏安装状态，请检查 MuMu 实例连接后重试。", "连接失败")
+
     def launch_game(self, pkg=GAME_PKG, wait_load=True, *, timeout=120):
         """先确认前台状态，启动命令与随后等前台共用时限。"""
         deadline = time.monotonic() + timeout

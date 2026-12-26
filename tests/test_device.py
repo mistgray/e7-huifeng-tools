@@ -10,6 +10,17 @@ from bot.process import ProcessCancelled
 
 
 class DeviceLaunchTests(unittest.TestCase):
+    def test_game_installation_requires_a_complete_answer(self):
+        self.device.shell = Mock(side_effect=["", "package:com.zlongame.cn.epicseven\r\nE7_QUERY_DONE"])
+        self.device.check_game_installation()
+        self.assertEqual(self.device.shell.call_count, 2)
+        self.device.shell = Mock(return_value="Error: unavailable\nE7_QUERY_DONE")
+        with self.assertRaisesRegex(MuMuError, "ADB"):
+            self.device.check_game_installation()
+        self.device.shell = Mock(return_value="package:com.zlongame.cn.epicseven.other\nE7_QUERY_DONE")
+        with self.assertRaisesRegex(MuMuError, "实例 0 未安装"):
+            self.device.check_game_installation()
+
     def setUp(self):
         self.device = Device.__new__(Device)
         self.device.index = 0

@@ -87,6 +87,45 @@ class GearScorerTests(unittest.TestCase):
             self.assertEqual(updated.call_count, 2)
             self.assertEqual(history.trendPoints[-1]["value"], 700)
 
+    def test_restore_initial_scores_survives_reopen_without_changing_classification(self):
+        with TemporaryDirectory() as directory, BytesIO() as image:
+            root = Path(directory) / "scores"
+            history = ScoreHistory(root)
+            Image.new("RGB", (40, 54), "white").save(image, "PNG")
+            key = history.archive.save(image.getvalue(), {"scoreDate": "2026-04-02"})[0]
+            history.prepare()
+            history._active = key
+            history._pending.pop(key)
+            history._apply_reading(key, {"values": {"total": 510}, "candidates": {"speed": 99},
+                                         "issue": "chart_scale"}, False)
+            self.assertEqual(history.updateLocalRecord(key, {"total": "600", "speed": "90"},
+                                                       "2026-5-3", "2", "朋友"), "")
+            self.assertEqual(history.updateScores(key, {"total": "800"}), "")
+            self.assertEqual(history.trendPoints[0]["value"], 800)
+            self.assertEqual(history.updateScores(key, {}, True), "")
+            reopened = ScoreHistory(root)
+            reopened.prepare()
+            record = reopened.visibleRecord(key)
+            self.assertEqual((record["localPrefix"], record["localDate"], record["localOrder"]),
+                             ("朋友", "2026-05-03", "2"))
+            self.assertEqual(reopened.trendPoints[0]["value"], 510)
+            self.assertEqual(record["scores"]["candidates"], {"speed": 99})
+            self.assertEqual(record["scores"]["recognitionIssue"], "chart_scale")
+            self.assertFalse(record["scores"]["edited"])
+
+    def test_previously_edited_record_cannot_invent_initial_scores(self):
+        with TemporaryDirectory() as directory, BytesIO() as image:
+            history = ScoreHistory(Path(directory) / "scores")
+            Image.new("RGB", (40, 54), "white").save(image, "PNG")
+            key = history.archive.save(image.getvalue(), {"scoreDate": "2026-05-01", "scores": {
+                "values": {"total": 700}, "edited": ["total"], "recognized": True,
+                "recognitionVersion": RECOGNITION_VERSION}})[0]
+            history.prepare()
+            self.assertEqual(history.updateScores(key, {"total": "710"}), "")
+            self.assertFalse(history.visibleRecord(key)["initialFields"])
+            self.assertTrue(history.updateScores(key, {}, True))
+            self.assertEqual(history.trendPoints[0]["value"], 710)
+
     def test_score_folders_persist_filter_and_preserve_manual_assignments(self):
         with TemporaryDirectory() as directory, BytesIO() as buffer:
             root = Path(directory) / "scores"
@@ -371,6 +410,25 @@ class GearScorerTests(unittest.TestCase):
             self.assertEqual(reopened.state["baselineId"], "")
             self.assertEqual(reopened.state["comparison"], {})
             self.assertEqual(json.loads((scores / "baseline.json").read_text(encoding="utf-8")), "")
+
+    def test_batch_stop_or_failure_does_not_offer_to_retry_only_last_file(self):
+        with TemporaryDirectory() as directory:
+            scorer = GearScorer(Path(directory), Mock())
+            scorer._available = True
+            urls = [QUrl.fromLocalFile(str(Path(directory) / f"{n}.txt")) for n in range(2)]
+            for cancel in (True, False):
+                self.assertTrue(scorer.startBatch(urls))
+                if cancel:
+                    scorer.cancel()
+                else:
+                    scorer._advance_batch()
+                    scorer._advance_batch()
+                self.assertFalse(scorer.busy)
+                self.assertTrue(scorer.state["batchStopped"])
+                self.assertFalse(scorer.state["retry"])
+                self.assertFalse(scorer.retry())
+                scorer.dismissRetry()
+                self.assertFalse(scorer.state["batchStopped"])
 
     def test_batch_scores_in_order_and_reports_partial_failure_once(self):
         with TemporaryDirectory() as directory:

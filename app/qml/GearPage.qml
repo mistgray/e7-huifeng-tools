@@ -14,8 +14,26 @@ ColumnLayout {
     property bool showResult: false
     property var summary: ({})
     readonly property bool working: scanning || !!scorer?.busy
-    readonly property bool showChecks: !setup.configured && !working && !setup.scoreError
+    readonly property bool showChecks: !setup.configured && !working && !setup.scoreError && !setup.pendingExport
+    signal revealOptions(Item item)
     property bool showFileOptions: false
+    property bool entering: false
+    onShowFileOptionsChanged: {
+        if (showFileOptions) optionsLayout.restart()
+        else optionsLayout.stop()
+    }
+    Timer {
+        id: optionsLayout
+        interval: 40
+        onTriggered: {
+            if (!page.showFileOptions || !fileOptions.visible) return
+            if (page.entering || !fileOptions.height) {
+                restart()
+                return
+            }
+            page.revealOptions(fileOptions)
+        }
+    }
     readonly property bool onlineScoring: !!scorer?.available
     readonly property var selected: page.equipment.selection
     readonly property bool hasFile: page.selected.path.length > 0
@@ -340,6 +358,7 @@ ColumnLayout {
                 }
                 ActionButton {
                     theme: page.theme
+                    objectName: "toggleGearFileOptions"
                     text: page.showFileOptions ? "收起文件操作" : "文件操作"
                     appearance: "link"
                     visible: page.onlineScoring
@@ -356,6 +375,7 @@ ColumnLayout {
                 }
             }
             RowLayout {
+                id: fileOptions
                 visible: page.hasFile && (page.showFileOptions || !page.onlineScoring)
                 Layout.fillWidth: true
                 spacing: 8

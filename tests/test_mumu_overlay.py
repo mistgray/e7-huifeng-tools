@@ -22,6 +22,17 @@ class OverlayInstanceTests(unittest.TestCase):
 
 
 class OverlayForegroundTests(unittest.TestCase):
+    def test_cleanup_cancels_mumu_focus_before_worker_finishes(self):
+        overlay = SimpleNamespace(
+            _mode="equipment", _match=InstanceWindow(30, 0, 10), _fribbels=InstanceWindow(10, 0, 5),
+            _toolbox=SimpleNamespace(phase="running", busy=True, gearScan={
+                "step": GearScanStage.OPENING_EQUIPMENT, "cleaningUp": True}),
+            _track=Mock(), _is_active=Mock(return_value=True), _read_window=Mock(), _present_mumu=Mock(),
+        )
+        TaskOverlay._run_changed(overlay)
+        TaskOverlay._equipment_target(overlay)
+        overlay._present_mumu.assert_not_called()
+
     def test_close_request_checks_the_window_owner_before_sending(self):
         window = InstanceWindow(42, 0, 123)
         native = SimpleNamespace(owns=Mock(return_value=False), _post=Mock(return_value=True))
@@ -136,4 +147,8 @@ class OverlayGeometryTests(unittest.TestCase):
         cover = (1000, 0, 1920, 800)
         bounds = inside_corner(view, view, 1, size, protected, usable=lambda rect: not overlaps(rect, cover))
         self.assertEqual(bounds, (8, 48, 248, 56))
+        cover = (0, 32, 1920, 880)
+        bounds = inside_corner(view, view, 1, size, protected, usable=lambda rect: not overlaps(rect, cover))
+        self.assertEqual(bounds, (1664, 976, 248, 56))
+        self.assertFalse(overlaps(bounds, protected))
         self.assertIsNone(inside_corner(view, view, 1, size, protected, usable=lambda _: False))

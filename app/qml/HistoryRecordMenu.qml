@@ -5,6 +5,7 @@ Menu {
     id: menu
     required property Theme theme
     property var record
+    property bool belowAnchor: false
     property bool expanded: false
     property bool closing: false
     property Item nextAnchor: null
@@ -45,7 +46,10 @@ Menu {
             return
         }
         record = entry
-        popup(anchor, -width - 6, 0)
+        if (belowAnchor)
+            popup(anchor, anchor.width - width, anchor.height + 4)
+        else
+            popup(anchor, -width - 6, 0)
     }
 
     property Transition menuEnter: Transition {

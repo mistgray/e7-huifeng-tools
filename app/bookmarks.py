@@ -219,6 +219,8 @@ class BookmarkWorker(QThread):
                 raise MuMuError("MuMu 已启动，但 ADB 在等待时间内仍未就绪。请查看本次日志。", "连接失败")
             self._check_stop()
             self._stage("正在检查游戏状态")
+            device.check_game_installation()
+            self._check_stop()
             bot = BookmarkBot(
                 device, str(paths.points_file()),
                 cfg={

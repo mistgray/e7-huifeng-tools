@@ -48,6 +48,25 @@ def _score_data(metadata):
             "recognitionIssue": issue if isinstance(issue, str) and issue in _RECOGNITION_HINTS else ""}
 
 
+def _initial_scores(metadata):
+    snapshot = metadata.get("initialScores")
+    if not isinstance(snapshot, dict):
+        return None
+    data = _score_data({"scores": snapshot})
+    return data if data["recognized"] and not data["edited"] else None
+
+
+def _score_fields(data):
+    values, candidates = data["values"], data["candidates"]
+    return [
+        {"key": field, "label": label, "text": str(values[field]) if field in values else "",
+         "candidate": str(candidates[field]) if field in candidates else "",
+         "value": values.get(field, 0), "known": field in values,
+         "manual": field in data["edited"]}
+        for field, label in SCORE_FIELDS
+    ]
+
+
 def _needs_read(data):
     filled = data["values"].keys() | set(data["edited"])
     return len(filled) < len(SCORE_FIELDS) and (
@@ -356,14 +375,8 @@ class ScoreHistory(QObject):
         folder = self._folders.assignments.get(key, "")
         data = _score_data(metadata)
         values = data["values"]
-        candidates = data["candidates"]
-        fields = [
-            {"key": field, "label": label, "text": str(values[field]) if field in values else "",
-             "candidate": str(candidates[field]) if field in candidates else "",
-             "value": values.get(field, 0), "known": field in values,
-             "manual": field in data["edited"]}
-            for field, label in SCORE_FIELDS
-        ]
+        fields = _score_fields(data)
+        initial = _initial_scores(metadata)
         local_date = local_score_date(metadata)
         data_time = read_timestamp(metadata.get("gearDataAt"))
         generated = recorded_datetime(metadata)
@@ -374,6 +387,7 @@ class ScoreHistory(QObject):
         record = {**metadata, "id": key, "imageUrl": QUrl.fromLocalFile(str(image)),
                   "displayTime": display,
                   "folderId": folder,
+                  "initialFields": _score_fields(initial) if initial else [],
                   "fields": fields, "scoreText": fields[0]["text"],
                   "unknownCount": len(SCORE_FIELDS) - len(values),
                   "recognitionHint": _RECOGNITION_HINTS.get(data["recognitionIssue"], ""),
@@ -458,6 +472,12 @@ class ScoreHistory(QObject):
             metadata, _ = entry
             data = _score_data(metadata)
             if not failed and _needs_read(data):
+                if "initialScores" not in metadata and not data["recognized"]:
+                    metadata["initialScores"] = {
+                        "values": _valid_scores(result["values"]), "candidates": _valid_scores(result["candidates"]),
+                        "recognized": True, "recognitionVersion": RECOGNITION_VERSION,
+                        "recognitionIssue": result.get("issue", ""),
+                    }
                 filled = data["values"].keys() | set(data["edited"])
                 data["values"].update({field: number for field, number in result["values"].items()
                                        if field not in filled})
@@ -488,8 +508,9 @@ class ScoreHistory(QObject):
         return True
 
     @Slot(str, "QVariantMap", result=str)
-    def updateScores(self, key, edits):
-        return self._update_record(key, edits)
+    @Slot(str, "QVariantMap", bool, result=str)
+    def updateScores(self, key, edits, restore=False):
+        return self._update_record(key, edits, restore=restore)
 
     @Slot(str, str, str, result=bool)
     def hasLocalPeers(self, key, day, prefix):
@@ -499,18 +520,20 @@ class ScoreHistory(QObject):
                                   for other, (metadata, _) in self._raw.items())
 
     @Slot(str, "QVariantMap", str, str, str, result=str)
-    def updateLocalRecord(self, key, edits, day, order, prefix=None):
+    @Slot(str, "QVariantMap", str, str, str, bool, result=str)
+    def updateLocalRecord(self, key, edits, day, order, prefix=None, restore=False):
         try:
             with self.archive.locked():
-                return self._update_record(key, edits, (day, order, prefix))
+                return self._update_record(key, edits, (day, order, prefix), restore=restore)
         except OSError:
             return "评分图库正在使用，或当前无法写入。请稍后重试。"
 
     @Slot(str, "QVariantMap", str, result=str)
-    def updateGearRecord(self, key, edits, timestamp):
-        return self._update_record(key, edits, gear_time=timestamp.strip())
+    @Slot(str, "QVariantMap", str, bool, result=str)
+    def updateGearRecord(self, key, edits, timestamp, restore=False):
+        return self._update_record(key, edits, gear_time=timestamp.strip(), restore=restore)
 
-    def _update_record(self, key, edits, local_fields=None, gear_time=None):
+    def _update_record(self, key, edits, local_fields=None, gear_time=None, restore=False):
         entry = read_record(self.root, key)
         if entry is None:
             return "这条评分记录已不存在。"
@@ -565,6 +588,16 @@ class ScoreHistory(QObject):
                 metadata["displayTime"] = display_time.strftime(fmt) if display_time else ""
 
         data = _score_data(metadata)
+        if restore:
+            data = _initial_scores(metadata)
+            if data is None:
+                return "这条记录没有可还原的识别结果。"
+            # Keep the restored candidate/unknown fields stable until a future recognizer upgrade.
+            data["recognitionVersion"] = RECOGNITION_VERSION
+        elif edits and "initialScores" not in metadata and data["recognized"] and not data["edited"]:
+            # Older records can only promise the last unedited result.
+            metadata["initialScores"] = _score_data(metadata)
+            metadata["beforeEditOnly"] = True
         for field, label in SCORE_FIELDS:
             if field not in edits:
                 continue
@@ -578,7 +611,7 @@ class ScoreHistory(QObject):
             data["candidates"].pop(field, None)
             if field not in data["edited"]:
                 data["edited"].append(field)
-        if (edits or details_changed) and not self._save_scores(key, metadata, data):
+        if (edits or details_changed or restore) and not self._save_scores(key, metadata, data):
             return "无法保存评分记录，请检查数据目录。"
         self._raw[key] = (metadata, image)
         self._publish()

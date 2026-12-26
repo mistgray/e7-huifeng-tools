@@ -160,9 +160,18 @@ class FribbelsScanner:
                 self.stop_requested = self.stop_requested or receipt.is_file()
 
     def export(self, path, *, resume=False):
-        if not (resume and path.is_file()):
+        existing = resume and path.is_file()
+        if not existing:
             self._finish_scan('collect' if resume and self.stop_requested else 'export', path)
-        count = gear_count(path)
+        try:
+            count = gear_count(path)
+        except GearScanError as error:
+            if not existing or path.name != "gear.partial.txt" or isinstance(error.__cause__, OSError):
+                raise
+            # Keep the invalid file for diagnosis. Save-Export refuses to overwrite it.
+            path.rename(path.with_name(f"gear.invalid-{uuid4().hex}.txt"))
+            self._finish_scan('collect', path)
+            count = gear_count(path)
         self.scanning = False
         if self.scan_process:
             self._finished_processes[self.executable] = self.scan_process
@@ -223,6 +232,8 @@ def scan_equipment(config, executable, stop_event, log, *, progress=None, on_pro
             bot._check_stop()
             raise GearScanError('MuMu 已启动，但 ADB 在等待时间内仍未就绪。请查看本次日志。')
         bot._check_stop()
+        device.check_game_installation()
+        bot._check_stop()
         if 'E7_GAME_CLOSED' not in device.shell('am force-stop %s && echo E7_GAME_CLOSED' % GAME_PKG):
             bot._check_stop()
             raise GearScanError('无法关闭第七史诗来准备扫描。')
@@ -243,7 +254,11 @@ def scan_equipment(config, executable, stop_event, log, *, progress=None, on_pro
         if not bot._wait_game_boot():
             raise GearScanError('启动流程未能进入游戏大厅。')
         progress(GearScanStage.OPENING_EQUIPMENT)
-        open_all_equipment(bot)
+        try:
+            open_all_equipment(bot)
+        except GearScanError as error:
+            bot.finish_diagnostics("failed", str(error))
+            raise
         bot._check_stop()
         progress(GearScanStage.SAVING)
         directory.mkdir(parents=True, exist_ok=True)

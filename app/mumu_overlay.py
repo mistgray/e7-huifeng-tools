@@ -140,10 +140,11 @@ def inside_corner(view, work, scale, size, protected, *, usable=None):
     y = max(top + round(48 * scale), work_top + gap)
     if x_min > x_max or y + height > min(bottom, work_bottom) - gap:
         return None
-    for x in (x_max, x_min):
-        bounds = x, y, width, height
-        if not overlaps(bounds, protected) and (usable is None or usable(bounds)):
-            return bounds
+    for top_edge in (y, min(bottom, work_bottom) - gap - height):
+        for x in (x_max, x_min):
+            bounds = x, top_edge, width, height
+            if not overlaps(bounds, protected) and (usable is None or usable(bounds)):
+                return bounds
     return None
 
 
@@ -379,7 +380,8 @@ class TaskOverlay(QObject):
             self._end()
         elif self._mode == "equipment":
             gear = self._toolbox.gearScan
-            self._gear_stage = gear["step"]
+            # Cleanup may begin before the worker advances past the game step.
+            self._gear_stage = GearScanStage.SAVING if gear.get("cleaningUp") else gear["step"]
             if self._fribbels is None and gear.get("fribbelsWindow"):
                 self._fribbels = InstanceWindow(int(gear["fribbelsWindow"]), 0, gear["fribbelsPid"])
             self._track()

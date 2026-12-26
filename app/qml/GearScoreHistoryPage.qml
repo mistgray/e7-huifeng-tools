@@ -11,6 +11,7 @@ Item {
     required property real viewportHeight
     signal bookmarksRequested(bool keyboardFocus)
     signal importRequested()
+    property bool showGuideExample: false
     property string selectedKey: ""
     property string saveKey: ""
     property string baselineToReveal: ""
@@ -18,6 +19,7 @@ Item {
     property bool editing: false
     property var editFields: []
     property var edits: ({})
+    property bool restoring: false
     property string editDate: ""
     property string editOrder: ""
     property string editPrefix: ""
@@ -127,6 +129,7 @@ Item {
         if (!record)
             return
         select(record.id)
+        restoring = false
         editFields = record.fields
         edits = ({})
         editDate = record.localDate || ""
@@ -156,11 +159,11 @@ Item {
             }
         }
         if (record.isLocal)
-            error = history.updateLocalRecord(selectedKey, values, editDate, editOrder, editPrefix)
+            error = history.updateLocalRecord(selectedKey, values, editDate, editOrder, editPrefix, restoring)
         else if (record.isGearScore)
-            error = history.updateGearRecord(selectedKey, values, editGearTime)
+            error = history.updateGearRecord(selectedKey, values, editGearTime, restoring)
         else
-            error = history.updateScores(selectedKey, values)
+            error = history.updateScores(selectedKey, values, restoring)
         if (!error)
             closeReview()
     }
@@ -407,6 +410,8 @@ Item {
                         theme: page.theme
                         appearance: "segment"
                         text: "评分总览"
+                        glyph: "overview"
+                        outlined: !selected
                         selected: page.summary
                         onClicked: page.select("")
                     }
@@ -458,6 +463,22 @@ Item {
                         busy: page.toolbox.busy
                         Layout.fillWidth: true
                         onDeleteRequested: keys => page.error = cleanup.reviewMany("scores", keys)
+                    }
+                    Rectangle {
+                        objectName: "scoreHistoryExample"
+                        visible: page.showGuideExample && !page.state.count
+                        Layout.fillWidth: true
+                        implicitHeight: 67
+                        color: page.theme.wash
+                        radius: 9
+                        Column {
+                            anchors.left: parent.left
+                            anchors.leftMargin: 10
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 5
+                            UiText { theme: page.theme; text: "示例 · 主号"; color: theme.muted; font.pixelSize: 12 }
+                            UiText { theme: page.theme; text: "2,485 分      ···"; font.weight: Font.DemiBold; font.pixelSize: 17 }
+                        }
                     }
                     ListView {
                         id: records
@@ -511,8 +532,11 @@ Item {
                                         Layout.preferredWidth: implicitWidth
                                         Layout.minimumWidth: 0
                                         elide: Text.ElideRight
-                                        ToolTip.visible: historyLabelHover.hovered && truncated
-                                        ToolTip.text: text
+                                        AppHint {
+                                            theme: page.theme
+                                            active: historyLabelHover.hovered && parent.truncated
+                                            text: parent.text
+                                        }
                                         HoverHandler { id: historyLabelHover }
                                     }
                                     LocalTag { visible: row.entry.isLocal }
@@ -618,13 +642,14 @@ Item {
                             spacing: 7
                             UiText {
                                 theme: page.theme
-                                text: page.state.activeFolder ? "这里还没有评分记录" : "还没有装备评分"
+                                text: page.showGuideExample ? "示例 · 评分总览" : page.state.activeFolder ? "这里还没有评分记录" : "还没有装备评分"
                                 font.pixelSize: 20
                                 font.weight: Font.DemiBold
                             }
                             UiText {
                                 theme: page.theme
-                                text: page.state.activeFolder ? "可从记录的更多菜单移入，也可以在管理时拖入。"
+                                text: page.showGuideExample ? "最新 2,485 分　·　基准 2,400 分　·　提升 85 分"
+                                      : page.state.activeFolder ? "可从记录的更多菜单移入，也可以在管理时拖入。"
                                                               : "完成一次百里评分后，原图和分数会保存在这里。"
                                 color: theme.muted
                                 wrapMode: Text.Wrap
@@ -738,9 +763,12 @@ Item {
                                         implicitHeight: 28
                                         padding: 3
                                         Accessible.name: "复制战力代码"
-                                        ToolTip.visible: hovered || visualFocus
-                                        ToolTip.delay: copied ? 0 : 250
-                                        ToolTip.text: copied ? "已复制" : "复制战力代码"
+                                        AppHint {
+                                            theme: page.theme
+                                            active: parent.hovered || parent.visualFocus
+                                            hoverDelay: parent.copied ? 0 : 250
+                                            text: parent.copied ? "已复制" : "复制战力代码"
+                                        }
                                         onClicked: {
                                             if (page.history.copyCode(page.record.id)) {
                                                 copiedKey = page.record.id
@@ -790,10 +818,14 @@ Item {
                                         padding: 2
                                         Accessible.name: "编辑评分说明"
                                         Accessible.description: explanation
-                                        ToolTip.visible: hovered || visualFocus
-                                        ToolTip.delay: 250
-                                        ToolTip.text: explanation
-                                        onClicked: ToolTip.show(explanation, 6500)
+                                        AppHint {
+                                            theme: page.theme
+                                            active: parent.hovered || parent.visualFocus
+                                            hoverDelay: 250
+                                            id: explanationHint
+                                            text: parent.explanation
+                                        }
+                                        onClicked: explanationHint.explain()
                                     }
                                 }
                             }
@@ -1000,6 +1032,14 @@ Item {
                                     }
                                 }
                             }
+                            UiText {
+                                theme: page.theme
+                                Layout.fillWidth: true
+                                wrapMode: Text.Wrap
+                                visible: page.restoring
+                                text: "已填回原值，点击「保存」后更新分数和图表。日期与分类不受还原影响。"
+                                color: theme.accent
+                            }
                             CheckBox {
                                 id: useCandidates
                                 objectName: "saveGearScoreCandidates"
@@ -1007,7 +1047,22 @@ Item {
                                 text: "同时保存候选分数"
                             }
                             RowLayout {
-                                Layout.alignment: Qt.AlignRight
+                                Layout.fillWidth: true
+                                ActionButton {
+                                    objectName: "restoreGearScores"
+                                    theme: page.theme
+                                    appearance: "link"
+                                    visible: !!page.record?.initialFields?.length
+                                    text: page.record?.beforeEditOnly ? "还原编辑前分数" : "还原首次识别"
+                                    onClicked: {
+                                        page.edits = ({})
+                                        useCandidates.checked = false
+                                        page.editFields = page.record.initialFields
+                                        page.restoring = true
+                                        page.error = ""
+                                    }
+                                }
+                                Item { Layout.fillWidth: true }
                                 ActionButton {
                                     theme: page.theme
                                     appearance: "link"

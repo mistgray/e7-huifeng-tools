@@ -24,8 +24,35 @@ Rectangle {
     readonly property bool scanning: toolbox.busy && toolbox.run.mode === "equipment"
     readonly property bool working: scanning || !!scorer?.busy
     readonly property var score: scorer?.state || ({})
-    readonly property bool scoreError: !working && !!score.retry && !result.canResume
-    readonly property bool setupMode: !working && !scoreError && !configured
+    readonly property bool pendingExport: !working && !!result.canResume
+    readonly property bool batchStopped: !!score.batchStopped && !score.retry
+    readonly property bool scoreError: !working && (!!score.retry || batchStopped) && !pendingExport
+    readonly property bool setupMode: !working && !scoreError && !pendingExport && !configured
+    readonly property string setupTitle: {
+        if (devices.checking) return "正在检测 MuMu"
+        if (devices.error) return "请检查 MuMu 设备"
+        if (!devices.directory) return "请先检测 MuMu"
+        if (!hasDevice) return devices.selected < 0 && devices.choices?.length
+            ? "请选择 MuMu 实例" : "请重新检测 MuMu"
+        if (environment.checking) return "正在检查扫描环境"
+        if (toolbox.fribbelsInstallers.state.active) return "正在准备扫描环境"
+        if (environment.restartRequired) return "请重启 Windows"
+        return "请检查配装器和扫描环境"
+    }
+    readonly property string setupHint: {
+        if (!hasDevice) {
+            if (devices.checking) return "正在查找安装目录和可用实例。"
+            if (devices.error) return devices.error
+            if (!devices.directory) return "点此卡片前往设置，检测 MuMu 安装位置。"
+            if (devices.selected < 0 && devices.choices?.length)
+                return "已找到 " + devices.choices.length + " 个实例。点此卡片，选装有国服《第七史诗》的那台。"
+            return "点此卡片，在设置中核对 MuMu 安装目录并刷新实例列表。"
+        }
+        if (environment.restartRequired) return "重启后请回到设置重新检查环境。"
+        if (!needsConfiguration) return "准备完成后会自动更新状态。"
+        const missing = environment.items.filter(item => item.state === "warning").map(item => item.name)
+        return (missing.length ? missing.join("、") + " 尚未就绪。" : "") + "点此卡片前往设置检查环境。"
+    }
     implicitHeight: Math.max(306, content.implicitHeight + 48)
     gradient: Gradient {
         orientation: Gradient.Horizontal
@@ -131,7 +158,7 @@ Rectangle {
                         width: 7
                         height: 7
                         radius: 4
-                        color: panel.working ? panel.theme.accent : panel.scoreError || panel.setupMode
+                        color: panel.working ? panel.theme.accent : panel.scoreError || panel.setupMode || panel.pendingExport
                                ? panel.theme.logWarning : panel.theme.success
                     }
                     UiText {
@@ -139,7 +166,8 @@ Rectangle {
                         font.pixelSize: 13
                         font.weight: Font.DemiBold
                         text: panel.scanning ? "第 " + Math.max(1, panel.result.step) + " / " + panel.result.steps + " 步"
-                            : panel.working ? "评分中" : panel.scoreError ? "可重试"
+                            : panel.working ? "评分中" : panel.pendingExport ? "待导出"
+                            : panel.scoreError ? (panel.batchStopped ? "批量评分" : "可重试")
                             : panel.configured ? "已就绪" : panel.needsConfiguration ? "待配置" : "检查中"
                     }
                 }
@@ -149,8 +177,10 @@ Rectangle {
         UiText {
             theme: panel.theme
             text: panel.scanning ? panel.result.status : panel.working ? "正在获取百里评分"
+                : panel.pendingExport ? "装备尚未导出"
+                : panel.scoreError && panel.batchStopped ? (panel.score.phase === "failed" ? "批量评分未完成" : "已停止批量评分")
                 : panel.scoreError ? (panel.score.phase === "failed" ? "评分未完成" : "已取消评分")
-                : panel.setupMode ? "先完成设备配置" : "从 MuMu 获取装备"
+                : panel.setupMode ? panel.setupTitle : "从 MuMu 获取装备"
             font.pixelSize: 28
             font.weight: Font.Bold
             wrapMode: Text.Wrap
@@ -160,15 +190,16 @@ Rectangle {
         UiText {
             theme: panel.theme
             visible: !!text
-            text: panel.setupMode ? "首次使用约需几分钟" : panel.scoreError || (panel.working && !panel.scanning)
+            text: panel.pendingExport ? "" : panel.setupMode ? (panel.hasDevice ? "MuMu · 实例 " + panel.devices.selected
+                : panel.environment.ready ? "Fribbels 扫描环境已就绪" : "") : panel.scoreError || (panel.working && !panel.scanning)
                 ? "" : "MuMu · 实例 " + panel.devices.selected + (panel.working ? "" : "　 /　约 1–2 分钟")
             font.weight: Font.DemiBold
         }
         UiText {
             theme: panel.theme
-            text: panel.scanning ? panel.result.detail : panel.working || panel.scoreError ? panel.score.detail
-                : panel.setupMode ? (panel.environment.restartRequired ? "请重启 Windows 后重新检查环境。"
-                    : "自动获取需要先选好 MuMu 实例，并配置 Fribbels 扫描环境。")
+            text: panel.pendingExport ? panel.result.detail
+                : panel.scanning ? panel.result.detail : panel.working || panel.scoreError ? panel.score.detail
+                : panel.setupMode ? panel.setupHint
                 : panel.onlineScoring ? "工具箱会导出 gear.txt，提交给百里并保存评分原图。"
                 : "使用 Fribbels 从选定的 MuMu 实例导出 gear.txt。"
             visible: !!text
@@ -200,7 +231,7 @@ Rectangle {
             ActionButton {
                 objectName: "cancelGearScoring"
                 theme: panel.theme
-                text: "取消评分"
+                text: panel.score.batchActive ? "停止批量评分" : "取消评分"
                 visible: panel.working
                 onClicked: panel.scorer.cancel()
             }
@@ -209,13 +240,13 @@ Rectangle {
                 theme: panel.theme
                 text: "重试评分"
                 appearance: "primary"
-                visible: panel.scoreError
+                visible: panel.scoreError && !!panel.score.retry
                 enabled: !panel.toolbox.busy
                 onClicked: panel.scorer.retry()
             }
             ActionButton {
                 theme: panel.theme
-                text: "返回获取"
+                text: panel.batchStopped ? "知道了" : "退出重试"
                 visible: panel.scoreError
                 onClicked: panel.scorer.dismissRetry()
             }
@@ -243,35 +274,54 @@ Rectangle {
                 }
             }
         }
-        UiText {
-            objectName: "gearScanDetail"
-            theme: panel.theme
-            text: panel.result.detail.length > 0
-                ? panel.result.status + " · " + panel.result.detail : panel.result.status
-            visible: !panel.working && !panel.scoreError && text.length > 0
-                     && (panel.result.outcome === "pending" || panel.result.outcome === "failed")
-                     && !panel.result.path
-            color: panel.result.outcome === "failed" ? theme.danger : theme.muted
-            wrapMode: Text.Wrap
+        RowLayout {
             Layout.fillWidth: true
+            visible: !panel.working && !panel.scoreError && !panel.pendingExport
+                     && panel.result.outcome === "failed" && !panel.result.path
+            UiText {
+                objectName: "gearScanDetail"
+                theme: panel.theme
+                text: panel.result.detail.length > 0
+                    ? panel.result.status + " · " + panel.result.detail : panel.result.status
+                color: theme.danger
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+            ActionButton {
+                objectName: "dismissGearFailureButton"
+                theme: panel.theme
+                text: "关闭提示"
+                appearance: "link"
+                Layout.alignment: Qt.AlignTop
+                onClicked: panel.toolbox.dismissGearFailure()
+            }
         }
         UiText {
             objectName: "gearResumeHint"
             theme: panel.theme
-            text: "本次装备还没保存。可直接点「继续导出」，工具箱会在需要时将 Fribbels 切到前台。切换后请让完成弹窗保持可见。"
-            visible: panel.result.canResume
+            text: "点「继续导出」后，请保持 Fribbels 导入页和完成弹窗可见。"
+                + (panel.result.resumeWithScore ? "保存后会继续提交给百里评分。" : "本次只保存 Gear 文件。")
+            visible: panel.pendingExport
             wrapMode: Text.Wrap
             Layout.fillWidth: true
         }
-        ActionButton {
-            objectName: "resumeGearExportButton"
-            theme: panel.theme
-            text: "继续导出"
-            visible: panel.result.canResume
-            enabled: !panel.scorer?.busy
-            appearance: "primary"
-            endGlyph: "arrow"
-            onClicked: panel.toolbox.resumeGearExport()
+        RowLayout {
+            visible: panel.pendingExport
+            spacing: 10
+            ActionButton {
+                objectName: "resumeGearExportButton"
+                theme: panel.theme
+                text: "继续导出"
+                appearance: "primary"
+                endGlyph: "arrow"
+                onClicked: panel.toolbox.resumeGearExport()
+            }
+            ActionButton {
+                objectName: "dismissGearExportButton"
+                theme: panel.theme
+                text: "退出本次导出"
+                onClicked: leaveExport.open()
+            }
         }
         UiText {
             theme: panel.theme
@@ -282,6 +332,43 @@ Rectangle {
             elide: Text.ElideMiddle
             Layout.fillWidth: true
         }
+    }
+
+    ConfirmationDialog {
+        id: leaveExport
+        objectName: "leaveGearExportDialog"
+        theme: panel.theme
+        toolbox: panel.toolbox
+        preferredWidth: 430
+        title: "退出本次导出？"
+        body: [
+            UiText {
+                theme: panel.theme
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: "退出后将无法从工具箱继续这次导出。Fribbels 会保持打开，如需本次结果，请在开始新扫描前手动保存。已有文件和历史记录都会保留。"
+            }
+        ]
+        footer: RowLayout {
+            Item { Layout.fillWidth: true }
+            ActionButton {
+                theme: panel.theme
+                text: "返回"
+                Layout.bottomMargin: 12
+                onClicked: leaveExport.reject()
+            }
+            ActionButton {
+                theme: panel.theme
+                objectName: "confirmLeaveGearExport"
+                text: "确认退出"
+                appearance: "danger"
+                Layout.bottomMargin: 12
+                Layout.rightMargin: 14
+                enabled: panel.pendingExport
+                onClicked: leaveExport.accept()
+            }
+        }
+        onAccepted: if (panel.pendingExport) panel.toolbox.dismissGearExport()
     }
 
     ConfirmationDialog {

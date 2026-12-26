@@ -143,10 +143,14 @@ Rectangle {
                     implicitHeight: 30
                     Accessible.name: "阶段运势说明"
                     Accessible.description: explanation
-                    ToolTip.visible: hovered
-                    ToolTip.delay: 250
-                    ToolTip.text: explanation
-                    onClicked: ToolTip.show(explanation, 6000)
+                    AppHint {
+                        theme: chart.theme
+                        active: parent.hovered || parent.visualFocus
+                        hoverDelay: 250
+                        id: explanationHint
+                        text: parent.explanation
+                    }
+                    onClicked: explanationHint.explain()
                 }
             }
         }

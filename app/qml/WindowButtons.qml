@@ -22,9 +22,12 @@ Row {
             focusPolicy: Qt.StrongFocus
             hoverEnabled: true
             Accessible.name: modelData.label
-            ToolTip.visible: hovered
-            ToolTip.delay: 650
-            ToolTip.text: modelData.label
+            AppHint {
+                theme: controls.theme
+                active: parent.hovered || parent.visualFocus
+                hoverDelay: 650
+                text: modelData.label
+            }
             Keys.onReturnPressed: button.click()
             Keys.onEnterPressed: button.click()
 

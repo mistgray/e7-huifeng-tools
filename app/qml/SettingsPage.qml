@@ -49,12 +49,12 @@ ColumnLayout {
         if (!shopOnly && !environment.checking && !downloads.active)
             toolbox.checkFribbelsEnvironment()
     }
-    onAutomaticChanged: if (automatic) Qt.callLater(detectSetup)
     Connections {
         target: page.coach
         function onActionRequested(action) {
             if (!page.automatic || page.toolbox.busy) return
             switch (action) {
+            case "start": page.detectSetup(); break
             case "directory": picker.chooseDirectory(); break
             case "instance": picker.chooseInstance(); break
             case "discover": page.toolbox.discoverDevices(); break
@@ -91,6 +91,7 @@ ColumnLayout {
     Timer { id: settleLesson; interval: 50; onTriggered: page.positionLesson() }
     function positionLesson() {
         if (!guided || entering) return
+        if (coach.awaitingStart) { revealAt(0); return }
         if (coach.confirming) {
             if (coach.missing) locate(coach.missing)
             else revealAt(shopOnly ? 0 : fribbelsSettings.y)
@@ -150,7 +151,6 @@ ColumnLayout {
     }
     Component.onCompleted: {
         Qt.callLater(presentLesson)
-        if (automatic) Qt.callLater(detectSetup)
     }
     InstallPlanDialog {
         id: plan
@@ -298,8 +298,11 @@ ColumnLayout {
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
                 HoverHandler { id: pathHover }
-                ToolTip.visible: pathHover.hovered
-                ToolTip.text: text
+                AppHint {
+                    theme: page.theme
+                    active: pathHover.hovered && parent.truncated
+                    text: parent.text
+                }
             }
             UiText {
                 theme: page.theme
@@ -568,7 +571,7 @@ ColumnLayout {
                 ActionButton {
                     objectName: "openCleanupTypeDialog"
                     theme: page.theme
-                    text: "管理本地数据"
+                    text: "清理本地数据"
                     enabled: !!page.toolbox.cleanupTypes && !page.toolbox.busy
                     onClicked: cleanup.chooseTypes()
                 }

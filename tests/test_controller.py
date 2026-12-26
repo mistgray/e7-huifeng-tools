@@ -225,6 +225,26 @@ class DemoControllerTests(unittest.TestCase):
         self.assertFalse(controller.gearScan["canResume"])
         attention.assert_called_once_with("equipment", "未能获取装备", "无法连接 MuMu")
 
+    def test_dismiss_pending_export_only_clears_its_own_task(self):
+        controller = self.controller
+        controller._run_mode, controller._phase = "equipment", "running"
+        controller._pending_gear_export = Mock()
+        controller._score_after_export = True
+        self.assertFalse(controller.dismissGearExport())
+        controller._phase = "finished"
+        self.assertTrue(controller.gearScan["resumeWithScore"])
+        controller._gear_state["outcome"] = "failed"
+        self.assertFalse(controller.dismissGearFailure())
+        self.assertTrue(controller.dismissGearExport())
+        self.assertFalse(controller.gearScan["canResume"])
+        self.assertFalse(controller.gearScan["resumeWithScore"])
+        self.assertFalse(controller.resumeGearExport())
+        self.assertEqual(controller.phase, "idle")
+        controller._run_mode, controller._phase = "simulation", "finished"
+        controller._pending_gear_export = Mock()
+        self.assertTrue(controller.dismissGearExport())
+        self.assertEqual(controller.phase, "finished")
+
     def test_custom_count_validates_and_progresses_on_each_short_run_tick(self):
         controller = self.controller
         for invalid in ("", "0", "-3", "2.5", "abc", str(MAX_REFRESH_COUNT + 1)):
@@ -435,6 +455,16 @@ class DemoControllerTests(unittest.TestCase):
         self.assertFalse(self.controller.deviceInfo["ready"])
         self.assertTrue(self.controller.onboardingSetupIssue("shop"))
         self.assertFalse(self.controller.startBookmarks(30, False))
+
+    def test_game_guides_resume_and_skip_retired_click_effect_lesson(self):
+        self.path.write_text(json.dumps({"onboarding_v1": {
+            "shop": "gameClickEffects", "gear": "gameDisplay"}}), encoding="utf-8")
+        reopened = DemoController(self.path)
+        self.assertEqual(reopened.onboardingProgress, {"shop": "gameLobbyMode", "gear": "gameDisplay"})
+        reopened.setOnboardingStep("gameTutorial", "done")
+        reopened.replayChapter("shop")
+        self.assertEqual(DemoController(self.path).onboardingProgress,
+                         {"gameTutorial": "done", "gear": "gameDisplay"})
 
     def test_practice_survives_restart_and_replay_is_scoped(self):
         self.controller.setOnboardingStep("gear", "practiceEnvironment")

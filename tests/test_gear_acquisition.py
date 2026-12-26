@@ -73,6 +73,20 @@ class GearScanWorkerTests(unittest.TestCase):
         lock = acquire_device_task_lock(self.data / "bookmarks")
         lock.unlock()
 
+    def test_validation_logs_stage_and_counts_without_values(self):
+        from bot.gear_scan import validate_gear_export
+
+        def invalid(*args, progress, **kwargs):
+            progress(GearScanStage.SAVING)
+            validate_gear_export({"items": [{"gear": "private", "main": {}}, {"gear": "private"}]})
+
+        with patch("app.gear_acquisition.scan_equipment", side_effect=invalid):
+            self.worker.run()
+        log = Path(self.worker.result["logPath"]).read_text(encoding="utf-8")
+        for text in ("仅导出装备", "第 5 步", "main 1", "substats 2"):
+            self.assertIn(text, log)
+        self.assertNotIn("private", log)
+
     def test_resume_uses_same_task_directory_without_rescanning(self):
         scanner = Mock(window="123456", window_pid=42)
 

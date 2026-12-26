@@ -324,6 +324,23 @@ try {
             self.assertEqual(scanner._finished_processes[self.exe], '4321:639000000010000000')
         self.assertEqual([call.args[0] for call in command.call_args_list], ['start', 'cancel'])
 
+    def test_invalid_staging_file_kept_and_recollected_only_on_resume(self):
+        scanner = FribbelsScanner(self.exe, Event())
+        target = self.root / 'gear.partial.txt'
+        invalid = json.dumps({'items': [{'gear': 'private', 'main': {}}, {'gear': 'private'}]})
+        target.write_text(invalid, encoding='utf-8')
+
+        def finish(action, path):
+            self.assertEqual(action, 'collect')
+            self.assertFalse(path.exists())
+            path.write_text(json.dumps({'items': [{'gear': 'Weapon', 'main': {}, 'substats': []}]}))
+
+        with patch.object(scanner, '_finish_scan', side_effect=finish) as command:
+            self.assertEqual(scanner.export(target, resume=True), 1)
+            self.assertEqual(scanner.export(target, resume=True), 1)
+            command.assert_called_once()
+        self.assertEqual(next(self.root.glob("gear.invalid-*.txt")).read_text(), invalid)
+
     def test_export_waits_once_then_explicit_resume_collects_same_result(self):
         scanner = FribbelsScanner(self.exe, Event())
         target = self.root / 'gear.txt'
@@ -398,6 +415,17 @@ try {
             with self.assertRaisesRegex(MuMuError, '所选 MuMu 设备不存在'):
                 scan_equipment({'mumu_index': -1}, self.exe, Event(), lambda _: None)
         scanner.assert_not_called()
+
+    def test_missing_game_never_starts_scan_or_force_stops_game(self):
+        with (patch('bot.fribbels.Device') as device,
+              patch('bot.fribbels.FribbelsScanner') as scanner,
+              patch('bot.fribbels.BookmarkBot')):
+            scanner.return_value.scanning = False
+            device.return_value.check_game_installation.side_effect = MuMuError('未安装游戏', '未安装游戏')
+            with self.assertRaisesRegex(MuMuError, '未安装游戏'):
+                scan_equipment({}, self.exe, Event(), lambda _: None, output_directory=self.root)
+            scanner.return_value.start.assert_not_called()
+            device.return_value.shell.assert_not_called()
 
     def test_prepare_failure_leaves_game_running(self):
         failure = GearScanError('未能确认 Fribbels 的导入入口')

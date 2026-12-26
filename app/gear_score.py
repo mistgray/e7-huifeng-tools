@@ -117,6 +117,8 @@ class GearScorer(QObject):
             "phase": self._phase,
             "batchSummary": self._batch_summary if self._phase == "saved" else "",
             "detail": detail,
+            "batchStopped": bool(self._batch_summary) and self._phase in ("failed", "cancelled"),
+            "batchActive": self._batch is not None and self._batch.total > 1,
             "retry": self._batch is None and self._source is not None and self._phase in ("failed", "cancelled"),
             "result": self._result,
         }
@@ -156,6 +158,8 @@ class GearScorer(QObject):
             self._start(*batch.pending.popleft())
             return
         self._batch = None
+        if batch.total > 1:
+            self._source = None
         self._phase = "saved" if batch.saved else "failed"
         self._detail = f"批量评分结束，成功 {batch.saved} 份，未完成 {batch.failed} 份。"
         self._batch_summary = self._detail
@@ -201,6 +205,7 @@ class GearScorer(QObject):
     @Slot()
     def dismissRetry(self):
         if not self.busy and self._phase in ("failed", "cancelled"):
+            self._batch_summary = ""
             self._source = None
             self._phase, self._detail = "idle", ""
             self.changed.emit()
@@ -340,7 +345,12 @@ class GearScorer(QObject):
             page.deleteLater()
         if self._batch is not None:
             if phase == "cancelled":
-                self._batch = None
+                batch, self._batch = self._batch, None
+                if batch.total > 1:
+                    self._source = None
+                    detail = (f"已停止批量评分。已保存 {batch.saved} 份，"
+                              f"未完成 {batch.total - batch.saved} 份。已导入的 Gear 文件仍可单独评分。")
+                    self._batch_summary = self._detail = detail
             else:
                 self._batch.saved += int(phase == "saved")
                 self._batch.failed += int(phase == "failed")

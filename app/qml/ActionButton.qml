@@ -10,6 +10,7 @@ Button {
     property string endGlyph
     property bool selected: false
     property bool underline: true
+    property bool outlined: appearance === "secondary" || appearance === "row"
 
     readonly property bool primary: appearance === "primary"
     readonly property bool navigation: appearance === "nav"
@@ -111,7 +112,7 @@ Button {
         transform: Translate { y: control.feedbackOffset }
         color: control.restingFill
         border.width: control.visualFocus ? 2
-                    : control.appearance === "secondary" || control.appearance === "row" ? 1 : 0
+                    : control.outlined ? 1 : 0
         border.color: control.visualFocus ? control.theme.accent
             : control.hovering ? Qt.tint(control.theme.line, Qt.alpha(control.theme.accent, 0.36)) : control.theme.line
         Rectangle {

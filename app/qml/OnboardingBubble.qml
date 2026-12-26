@@ -10,7 +10,8 @@ Rectangle {
     readonly property string cue: entry ? entry.title : ""
     readonly property url illustration: entry?.image ? "../assets/onboarding/" + entry.image + ".png" : ""
     readonly property bool welcome: entry?.art === "welcome"
-    readonly property color tone: entry?.art === "setup" ? theme.logWarning : theme.accent
+    readonly property bool gameSeen: !!entry?.gameSeen
+    readonly property color tone: gameSeen ? theme.success : entry?.art === "setup" ? theme.logWarning : theme.accent
     property real reveal: 1
     property real entryOpacity: .76
     property real travelY: 7
@@ -161,6 +162,16 @@ Rectangle {
                     Accessible.role: Accessible.Heading
                 }
                 UiText {
+                    visible: bubble.gameSeen
+                    theme: bubble.theme
+                    text: "你已看过 MuMu 与游戏设置教程。"
+                    color: theme.success
+                    font.pixelSize: 13
+                    font.weight: Font.DemiBold
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                }
+                UiText {
                     objectName: "guideDetail"
                     theme: bubble.theme
                     text: bubble.entry?.detail || ""
@@ -175,7 +186,7 @@ Rectangle {
                     theme: bubble.theme
                     text: bubble.entry?.warning || ""
                     visible: text.length > 0
-                    color: theme.danger
+                    color: bubble.gameSeen ? theme.muted : theme.danger
                     font.pixelSize: 13
                     font.weight: Font.DemiBold
                     wrapMode: Text.Wrap
@@ -268,12 +279,23 @@ Rectangle {
                 id: primaryButton
                 objectName: "guidePrimary"
                 theme: bubble.theme
-                appearance: "primary"
+                appearance: bubble.gameSeen ? "link" : "primary"
                 implicitHeight: 32
                 enabled: advanceCountdown.secondsRemaining === 0
                 text: (bubble.entry?.primary || "") + (advanceCountdown.secondsRemaining > 0
                     ? "（" + advanceCountdown.secondsRemaining + " 秒）" : "")
                 onClicked: bubble.guide.act(bubble.entry.action, bubble.entry.chapter)
+            }
+            ActionButton {
+                objectName: "guideSkipGame"
+                visible: !!bubble.entry?.skipGame
+                enabled: advanceCountdown.secondsRemaining === 0
+                theme: bubble.theme
+                appearance: bubble.gameSeen ? "primary" : "link"
+                endGlyph: bubble.gameSeen ? "arrow" : ""
+                implicitHeight: 32
+                text: bubble.gameSeen ? "已设置，继续" : "之前已经设置好了"
+                onClicked: bubble.guide.act(bubble.entry.chapter === "shop" ? "controls" : "auto", bubble.entry.chapter)
             }
             Item { Layout.fillWidth: true }
         }

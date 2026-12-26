@@ -25,6 +25,11 @@ APP_DIR = Path(__file__).resolve().parent
 
 class _StopScrollOnPress(QObject):
     def eventFilter(self, window, event):
+        # Qt Quick can start a button press on a right-button drag. Keep
+        # the press/release pair for context menus, but not drag-only moves.
+        if (event.type() == QEvent.Type.MouseMove and event.buttons() == Qt.RightButton
+                and event.pointingDevice().type() != QInputDevice.DeviceType.TouchScreen):
+            return True
         if (event.type() in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick)
                 and event.button() == Qt.MouseButton.LeftButton
                 and event.pointingDevice().type() != QInputDevice.DeviceType.TouchScreen):
